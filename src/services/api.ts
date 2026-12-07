@@ -1,0 +1,275 @@
+import { TaxCalculationOutput, TaxInput } from '../tax_engine/types.ts';
+
+const API_BASE = (import.meta.env.VITE_API_BASE_URL as string | undefined)?.replace(/\/$/, '') || '/api';
+
+// In-memory session token (never persisted to localStorage/sessionStorage)
+let authToken: string | null = null;
+
+export function setAuthToken(token: string | null) {
+  authToken = token;
+}
+
+export function getAuthToken(): string | null {
+  return authToken;
+}
+
+async function request<T>(path: string, options: RequestInit = {}): Promise<T> {
+  const headers: Record<string, string> = {
+    'Content-Type': 'application/json',
+    ...((options.headers as Record<string, string>) || {}),
+  };
+  if (authToken) {
+    headers.Authorization = `Bearer ${authToken}`;
+  }
+
+  const res = await fetch(`${API_BASE}${path}`, {
+    ...options,
+    headers,
+  });
+
+  const contentType = res.headers.get('content-type') || '';
+  if (!res.ok) {
+    let errorMsg = `Request failed (${res.status})`;
+    if (contentType.includes('application/json')) {
+      const data = await res.json().catch(() => ({}));
+      if (data?.error) errorMsg = data.error;
+    }
+    throw new Error(errorMsg);
+  }
+
+  if (contentType.includes('application/json')) {
+    return (await res.json()) as T;
+  }
+  return {} as T;
+}
+
+export interface AuthUser {
+  id: number;
+  email: string;
+  fullName: string;
+}
+
+export interface UserProfileData {
+  fullName: string;
+  email: string;
+  ageGroup: 'below60' | 'senior' | 'super_senior';
+  employmentType: 'salaried' | 'self_employed' | 'business' | 'pensioner';
+  isMetro: boolean;
+  isGovtEmployee: boolean;
+  defaultFy: 'FY 2024-25' | 'FY 2025-26';
+  panMasked: string;
+}
+
+export interface SavedIncomeRecord {
+  id: number;
+  financial_year: 'FY 2024-25' | 'FY 2025-26';
+  label: string;
+  gross_salary: number;
+  basic_plus_da: number;
+  hra_received: number;
+  rent_paid: number;
+  lta_claimed: number;
+  professional_tax: number;
+  self_occupied_loan_interest: number;
+  rental_income: number;
+  municipal_taxes_paid: number;
+  let_out_loan_interest: number;
+  business_net_profit: number;
+  stcg_111a: number;
+  ltcg_112a: number;
+  other_stcg: number;
+  savings_interest: number;
+  fd_other_interest: number;
+  dividend_income: number;
+  unsupported_income_amount: number;
+  unsupported_income_category: string;
+  created_at: string;
+}
+
+export interface SavedDeductionRecord {
+  id: number;
+  financial_year: 'FY 2024-25' | 'FY 2025-26';
+  label: string;
+  sec_80c: number;
+  sec_80ccd_1b: number;
+  sec_80ccd_2: number;
+  sec_80d_self: number;
+  sec_80d_parents: number;
+  parents_senior: number;
+  sec_80e: number;
+  sec_80g: number;
+  sec_80tt: number;
+  created_at: string;
+}
+
+export interface SavedCalculation {
+  id: number;
+  financialYear: 'FY 2024-25' | 'FY 2025-26';
+  title: string;
+  grossIncome: number;
+  oldTax: number;
+  newTax: number;
+  recommendedRegime: 'old' | 'new' | 'tie';
+  potentialSavings: number;
+  input: TaxInput;
+  result: TaxCalculationOutput;
+  createdAt: string;
+}
+
+export interface AIMessageItem {
+  id: number;
+  role: 'user' | 'assistant';
+  message: string;
+  context_calculation_id?: number | null;
+  created_at: string;
+}
+
+export interface GeneratedReportItem {
+  id: number;
+  calculation_id: number;
+  report_title: string;
+  financial_year: string;
+  created_at: string;
+  old_tax?: number;
+  new_tax?: number;
+  recommended_regime?: string;
+  potential_savings?: number;
+}
+
+export const api = {
+  // Public
+  previewTax(input: Partial<TaxInput>) {
+    return request<{ calculation: TaxCalculationOutput }>('/tax/preview', {
+      method: 'POST',
+      body: JSON.stringify(input),
+    });
+  },
+
+  // Auth
+  register(payload: { fullName: string; email: string; password: string }) {
+    return request<{ token: string; user: AuthUser }>('/auth/register', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+  login(payload: { email: string; password: string }) {
+    return request<{ token: string; user: AuthUser }>('/auth/login', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+  logout() {
+    return request<{ message: string }>('/auth/logout', { method: 'POST' });
+  },
+
+  // Profile
+  getProfile() {
+    return request<{ profile: UserProfileData }>('/profile');
+  },
+  updateProfile(profile: Partial<UserProfileData>) {
+    return request<{ profile: UserProfileData }>('/profile', {
+      method: 'PUT',
+      body: JSON.stringify(profile),
+    });
+  },
+
+  // Income
+  listIncome() {
+    return request<{ records: SavedIncomeRecord[] }>('/income');
+  },
+  createIncome(payload: Partial<TaxInput> & { label: string }) {
+    return request<{ record: SavedIncomeRecord }>('/income', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+  updateIncome(id: number, payload: Partial<TaxInput> & { label: string }) {
+    return request<{ record: SavedIncomeRecord }>(`/income/${id}`, {
+      method: 'PUT',
+      body: JSON.stringify(payload),
+    });
+  },
+  deleteIncome(id: number) {
+    return request<{ deleted: boolean }>(`/income/${id}`, { method: 'DELETE' });
+  },
+
+  // Deductions
+  listDeductions() {
+    return request<{ records: SavedDeductionRecord[] }>('/deductions');
+  },
+  createDeduction(payload: Partial<TaxInput> & { label: string }) {
+    return request<{ record: SavedDeductionRecord }>('/deductions', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+  deleteDeduction(id: number) {
+    return request<{ deleted: boolean }>(`/deductions/${id}`, { method: 'DELETE' });
+  },
+
+  // Tax Calculation & History
+  calculateTax(payload: Partial<TaxInput> & { title?: string; save?: boolean }) {
+    return request<{
+      calculationId: number | null;
+      input: TaxInput;
+      calculation: TaxCalculationOutput;
+    }>('/tax/calculate', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+  getTaxHistory() {
+    return request<{ calculations: SavedCalculation[] }>('/tax/history');
+  },
+  deleteCalculation(id: number) {
+    return request<{ deleted: boolean }>(`/tax/history/${id}`, { method: 'DELETE' });
+  },
+
+  // AI Advisor
+  getAiHistory() {
+    return request<{ messages: AIMessageItem[] }>('/ai/history');
+  },
+  clearAiHistory() {
+    return request<{ cleared: boolean }>('/ai/history', { method: 'DELETE' });
+  },
+  sendAiMessage(message: string) {
+    return request<{ reply: string; messageId: number; usedCalculationId: number | null }>(
+      '/ai/chat',
+      {
+        method: 'POST',
+        body: JSON.stringify({ message }),
+      }
+    );
+  },
+
+  // Reports
+  listReports() {
+    return request<{ reports: GeneratedReportItem[] }>('/reports');
+  },
+  generateReport(payload: { calculationId: number; reportTitle?: string }) {
+    return request<{ report: GeneratedReportItem }>('/reports/generate', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+  deleteReport(id: number) {
+    return request<{ deleted: boolean }>(`/reports/${id}`, { method: 'DELETE' });
+  },
+  async downloadReportPdf(reportId: number, filename: string) {
+    const headers: Record<string, string> = {};
+    if (authToken) headers.Authorization = `Bearer ${authToken}`;
+    const res = await fetch(`${API_BASE}/reports/${reportId}/pdf`, { headers });
+    if (!res.ok) {
+      throw new Error('Failed to download PDF report.');
+    }
+    const blob = await res.blob();
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `${filename.replace(/[^a-zA-Z0-9_-]+/g, '_')}.pdf`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(url);
+  },
+};

@@ -1,0 +1,8 @@
+{
+  "name": "Tax Saving Assistant",
+  "description": "AI-powered Indian tax planning, Old vs New Regime comparison, deduction optimisation, and advisory platform.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
