@@ -485,16 +485,19 @@ def get_tax_summary(calc_id: int):
     row = TaxCalculation.query.filter_by(id=calc_id, user_id=g.current_user.id).first()
     if not row:
         return jsonify({"success": False, "error": "Calculation not found."}), 404
+
     calc_input = json.loads(row.input_json)
     calc_result = json.loads(row.result_json)
+
     summary = build_tax_summary(
         calc_input,
         calc_result,
         calculation_id=row.id,
         calculation_date=row.created_at.isoformat() if row.created_at else None,
     )
-    return jsonify({"success": True, "summary": summary})
 
+    summary["recommended_regime"] = calc_result["recommendedRegime"]
+    return jsonify({"success": True, "summary": summary})
 
 @api_bp.post("/tax/optimize")
 @require_auth
