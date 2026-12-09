@@ -11,6 +11,7 @@ export function generateTaxReportPdfBuffer(params: {
   userEmail: string;
   generatedAt: string;
   calculation: TaxCalculationOutput;
+  calculationId?: number;
 }): Promise<Buffer> {
   return new Promise((resolve, reject) => {
     const doc = new PDFDocument({ margin: 48, size: 'A4' });
@@ -33,12 +34,14 @@ export function generateTaxReportPdfBuffer(params: {
       .fontSize(11)
       .font('Helvetica-Bold')
       .text(params.reportTitle, { align: 'left' });
+    const calcPart = params.calculationId ? `  |  Calc #${params.calculationId}` : '';
+    const rulePart = calculation.ruleVersion ? `  |  Rule: ${calculation.ruleVersion}` : '';
     doc
       .fillColor(slate)
       .fontSize(9)
       .font('Helvetica')
       .text(
-        `Taxpayer: ${params.userName} (${params.userEmail})  |  ${calculation.financialYear} (${calculation.assessmentYear})  |  Generated: ${params.generatedAt}`
+        `Taxpayer: ${params.userName} (${params.userEmail})  |  ${calculation.financialYear} (${calculation.assessmentYear})${rulePart}${calcPart}  |  Generated: ${params.generatedAt}`
       );
     doc.moveDown(0.75);
     doc.moveTo(48, doc.y).lineTo(547, doc.y).strokeColor(border).lineWidth(1).stroke();

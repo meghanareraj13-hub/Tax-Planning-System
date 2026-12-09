@@ -105,8 +105,10 @@ export interface SavedDeductionRecord {
 export interface SavedCalculation {
   id: number;
   financialYear: 'FY 2024-25' | 'FY 2025-26';
+  ruleVersion?: string;
   title: string;
   grossIncome: number;
+  totalDeductions?: number;
   oldTax: number;
   newTax: number;
   recommendedRegime: 'old' | 'new' | 'tie';
@@ -129,11 +131,103 @@ export interface GeneratedReportItem {
   calculation_id: number;
   report_title: string;
   financial_year: string;
+  file_name?: string;
+  file_format?: string;
+  file_size_bytes?: number;
   created_at: string;
   old_tax?: number;
   new_tax?: number;
   recommended_regime?: string;
   potential_savings?: number;
+}
+
+export interface DeductionCatalogResponse {
+  success: boolean;
+  tax_year: string;
+  financial_year: string;
+  assessment_year: string;
+  rule_version: string;
+  verification_status?: string;
+  source_references: string[];
+  categories: Array<{
+    section: string;
+    name: string;
+    old_regime_limit: string | number | Record<string, number>;
+    new_regime_limit: string | number;
+    old_regime_eligible: boolean;
+    new_regime_eligible: boolean;
+    eligibility?: string;
+  }>;
+}
+
+export interface TaxSummaryResponse {
+  success: boolean;
+  summary: {
+    calculationId: number | null;
+    calculationDate: string | null;
+    taxYear: string;
+    assessmentYear: string;
+    ruleVersion: string;
+    grossTotalIncome: number;
+    totalEligibleDeductions: {
+      oldRegime: number;
+      newRegime: number;
+    };
+    oldRegimeTaxableIncome: number;
+    newRegimeTaxableIncome: number;
+    oldRegimeTaxLiability: number;
+    newRegimeTaxLiability: number;
+    recommendedTaxRegime: string;
+    estimatedPotentialSavings: number;
+    recommendationDetails: {
+      financialYear: string;
+      ruleVersion: string;
+      recommendedRegime: string;
+      recommendedRegimeLabel: string;
+      estimatedSavings: number;
+      reasons: string[];
+      unusedDeductionOpportunities: Array<{
+        section: string;
+        title: string;
+        remainingHeadroom: number;
+        estimatedTaxSavingsOld: number;
+        estimatedTaxSavingsNew: number;
+        recommendation: string;
+        suitabilityNote: string;
+      }>;
+      missingInformation: string[];
+    };
+    assumptions: string[];
+    disclaimer: string;
+  };
+}
+
+export interface AIRecommendationsResponse {
+  success: boolean;
+  calculation_id: number;
+  tax_year: string;
+  rule_version?: string;
+  recommendations: {
+    financialYear: string;
+    ruleVersion: string;
+    recommendedRegime: string;
+    recommendedRegimeLabel: string;
+    estimatedSavings: number;
+    reasons: string[];
+    unusedDeductionOpportunities: Array<{
+      section: string;
+      title: string;
+      remainingHeadroom: number;
+      estimatedTaxSavingsOld: number;
+      estimatedTaxSavingsNew: number;
+      recommendation: string;
+      suitabilityNote: string;
+    }>;
+    missingInformation: string[];
+  };
+  ai_explanation: string | null;
+  ai_available: boolean;
+  ai_error: string | null;
 }
 
 export const api = {
@@ -208,15 +302,37 @@ export const api = {
   },
 
   // Tax Calculation & History
+  getDeductionCatalog(taxYear?: string) {
+    const q = taxYear ? `?tax_year=${encodeURIComponent(taxYear)}` : '';
+    return request<DeductionCatalogResponse>(`/tax/deductions${q}`);
+  },
   calculateTax(payload: Partial<TaxInput> & { title?: string; save?: boolean }) {
     return request<{
+      success?: boolean;
       calculationId: number | null;
       input: TaxInput;
       calculation: TaxCalculationOutput;
+      summary?: TaxSummaryResponse['summary'];
     }>('/tax/calculate', {
       method: 'POST',
       body: JSON.stringify(payload),
     });
+  },
+  compareRegimes(calculationId?: number) {
+    const q = calculationId ? `?calculationId=${calculationId}` : '';
+    return request<{
+      success: boolean;
+      calculation_id: number;
+      tax_year: string;
+      assessment_year: string;
+      rule_version: string;
+      recommended_regime: string;
+      potential_savings: number;
+      calculation: TaxCalculationOutput;
+    }>(`/tax/compare${q}`);
+  },
+  getTaxSummary(calculationId: number) {
+    return request<TaxSummaryResponse>(`/tax/summary/${calculationId}`);
   },
   getTaxHistory() {
     return request<{ calculations: SavedCalculation[] }>('/tax/history');
@@ -232,14 +348,20 @@ export const api = {
   clearAiHistory() {
     return request<{ cleared: boolean }>('/ai/history', { method: 'DELETE' });
   },
-  sendAiMessage(message: string) {
-    return request<{ reply: string; messageId: number; usedCalculationId: number | null }>(
-      '/ai/chat',
+  sendAiMessage(message: string, calculationId?: number) {
+    return request<{ reply: string; answer?: string; messageId: number; usedCalculationId: number | null }>(
+      '/ai/ask',
       {
         method: 'POST',
-        body: JSON.stringify({ message }),
+        body: JSON.stringify({ question: message, message, calculationId }),
       }
     );
+  },
+  getAiRecommendations(calculationId?: number) {
+    return request<AIRecommendationsResponse>('/ai/recommendations', {
+      method: 'POST',
+      body: JSON.stringify(calculationId ? { calculationId } : {}),
+    });
   },
 
   // Reports
@@ -254,6 +376,23 @@ export const api = {
   },
   deleteReport(id: number) {
     return request<{ deleted: boolean }>(`/reports/${id}`, { method: 'DELETE' });
+  },
+  async downloadCalculationPdf(calculationId: number, filename = `tax_calculation_${calculationId}`) {
+    const headers: Record<string, string> = {};
+    if (authToken) headers.Authorization = `Bearer ${authToken}`;
+    const res = await fetch(`${API_BASE}/tax/report/${calculationId}`, { headers });
+    if (!res.ok) {
+      throw new Error('Failed to download calculation PDF report.');
+    }
+    const blob = await res.blob();
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `${filename.replace(/[^a-zA-Z0-9_-]+/g, '_')}.pdf`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(url);
   },
   async downloadReportPdf(reportId: number, filename: string) {
     const headers: Record<string, string> = {};

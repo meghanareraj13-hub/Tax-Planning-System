@@ -117,6 +117,8 @@ export interface OptimisationOpportunity {
 export interface TaxCalculationOutput {
   financialYear: FinancialYear;
   assessmentYear: string;
+  ruleVersion?: string;
+  sourceReferences?: string[];
   incomeSummary: {
     salaryGross: number;
     housePropertyOld: number;

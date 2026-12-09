@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   Bar,
   BarChart,
@@ -10,7 +10,7 @@ import {
 } from 'recharts';
 import { Info, Save, Trash2 } from 'lucide-react';
 import { useApp } from '../context/AppContext.tsx';
-import { api } from '../services/api.ts';
+import { api, DeductionCatalogResponse } from '../services/api.ts';
 import { calculateTaxes } from '../tax_engine/calculator.ts';
 import { formatDateShort, formatInr } from '../utils/format.ts';
 
@@ -21,6 +21,22 @@ export default function DeductionOptimisationPage() {
   const [saving, setSaving] = useState(false);
   const [notice, setNotice] = useState('');
   const [error, setError] = useState('');
+  const [catalog, setCatalog] = useState<DeductionCatalogResponse | null>(null);
+
+  useEffect(() => {
+    let active = true;
+    api
+      .getDeductionCatalog(activeDraft.financialYear)
+      .then((res) => {
+        if (active) setCatalog(res);
+      })
+      .catch(() => {
+        // Fallback to local engine rule metadata if offline
+      });
+    return () => {
+      active = false;
+    };
+  }, [activeDraft.financialYear]);
 
   const [sim80C, setSim80C] = useState(activeDraft.sec80C);
   const [sim80CCD1B, setSim80CCD1B] = useState(activeDraft.sec80CCD1B);
@@ -110,6 +126,7 @@ export default function DeductionOptimisationPage() {
       <div>
         <p className="text-xs text-slate-500">
           {baseline.financialYear} · Based on Gross Income {formatInr(baseline.incomeSummary.totalGrossIncome)}
+          {catalog ? ` · Verified Rule ${catalog.rule_version}` : ''}
         </p>
         <h1 className="font-display text-2xl font-bold text-slate-950 mt-0.5">
           Deduction Optimisation

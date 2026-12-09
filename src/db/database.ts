@@ -123,9 +123,32 @@ export function initDatabase() {
       calculation_id INTEGER NOT NULL REFERENCES tax_calculations(id) ON DELETE CASCADE,
       report_title TEXT NOT NULL,
       financial_year TEXT NOT NULL,
+      file_name TEXT NOT NULL DEFAULT '',
+      file_format TEXT NOT NULL DEFAULT 'application/pdf',
+      file_size_bytes INTEGER NOT NULL DEFAULT 0,
       created_at TEXT NOT NULL DEFAULT (datetime('now'))
     );
   `);
+
+  const alterStatements = [
+    "ALTER TABLE deduction_records ADD COLUMN hra_claimed REAL NOT NULL DEFAULT 0",
+    "ALTER TABLE deduction_records ADD COLUMN sec_24b REAL NOT NULL DEFAULT 0",
+    "ALTER TABLE deduction_records ADD COLUMN other_eligible_deductions REAL NOT NULL DEFAULT 0",
+    "ALTER TABLE tax_calculations ADD COLUMN total_deductions REAL NOT NULL DEFAULT 0",
+    "ALTER TABLE tax_calculations ADD COLUMN old_taxable_income REAL NOT NULL DEFAULT 0",
+    "ALTER TABLE tax_calculations ADD COLUMN new_taxable_income REAL NOT NULL DEFAULT 0",
+    "ALTER TABLE tax_calculations ADD COLUMN rule_version TEXT NOT NULL DEFAULT '2025.1-FA-2025'",
+    "ALTER TABLE generated_reports ADD COLUMN file_name TEXT NOT NULL DEFAULT ''",
+    "ALTER TABLE generated_reports ADD COLUMN file_format TEXT NOT NULL DEFAULT 'application/pdf'",
+    "ALTER TABLE generated_reports ADD COLUMN file_size_bytes INTEGER NOT NULL DEFAULT 0",
+  ];
+  for (const stmt of alterStatements) {
+    try {
+      db.exec(stmt);
+    } catch {
+      // Column already exists on existing DB
+    }
+  }
 }
 
 export function hashPassword(password: string): string {

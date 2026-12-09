@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { AlertTriangle, CheckCircle2, Info, Play } from 'lucide-react';
+import { AlertTriangle, CheckCircle2, Download, Info, Play } from 'lucide-react';
 import { useApp } from '../context/AppContext.tsx';
 import { api } from '../services/api.ts';
 import { AgeGroup, EmploymentType, FinancialYear, TaxCalculationOutput } from '../tax_engine/types.ts';
@@ -19,7 +19,9 @@ export default function TaxCalculatorPage() {
   const [result, setResult] = useState<TaxCalculationOutput | null>(
     calculations[0]?.result || null
   );
+  const [savedCalcId, setSavedCalcId] = useState<number | null>(calculations[0]?.id || null);
   const [calculating, setCalculating] = useState(false);
+  const [downloadingPdf, setDownloadingPdf] = useState(false);
   const [error, setError] = useState('');
   const [savedNotice, setSavedNotice] = useState('');
 
@@ -85,12 +87,25 @@ export default function TaxCalculatorPage() {
         save: true,
       });
       setResult(res.calculation);
+      setSavedCalcId(res.calculationId);
       await refreshWorkspace();
       setSavedNotice('Calculation computed deterministically and saved to history.');
     } catch (err) {
       setError((err as Error).message);
     } finally {
       setCalculating(false);
+    }
+  }
+
+  async function handleDownloadPdf() {
+    if (!savedCalcId || downloadingPdf) return;
+    setDownloadingPdf(true);
+    try {
+      await api.downloadCalculationPdf(savedCalcId, title || `tax_calculation_${savedCalcId}`);
+    } catch (err) {
+      setError((err as Error).message);
+    } finally {
+      setDownloadingPdf(false);
     }
   }
 
@@ -312,6 +327,25 @@ export default function TaxCalculatorPage() {
       {/* Detailed Deterministic Breakdown */}
       {result && (
         <div className="space-y-6">
+          <div className="flex flex-wrap items-center justify-between gap-3 bg-white border border-slate-200 rounded-xl px-5 py-3 text-xs">
+            <div className="text-slate-600">
+              Tax Year: <span className="font-semibold text-slate-900">{result.financialYear}</span> ({result.assessmentYear})
+              {result.ruleVersion && (
+                <span className="ml-3 font-mono text-slate-500">Rule: {result.ruleVersion}</span>
+              )}
+            </div>
+            {savedCalcId && (
+              <button
+                type="button"
+                onClick={handleDownloadPdf}
+                disabled={downloadingPdf}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-300 bg-white text-xs font-medium text-slate-800 hover:bg-slate-50 cursor-pointer disabled:opacity-50"
+              >
+                <Download className="w-3.5 h-3.5" />
+                {downloadingPdf ? 'Preparing PDF...' : 'Download Calculation PDF'}
+              </button>
+            )}
+          </div>
           <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
             {[result.oldRegime, result.newRegime].map((reg) => (
               <div key={reg.regime} className="bg-white border border-slate-200 rounded-xl p-6 space-y-5">

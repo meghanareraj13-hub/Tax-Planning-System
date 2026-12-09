@@ -18,9 +18,21 @@ test.after(async () => {
   await new Promise<void>((resolve) => server.close(() => resolve()));
 });
 
-test('Auth, Income CRUD, Calculation persistence, Access Control, and PDF Generation', async () => {
+test('Auth, Income CRUD, Calculation persistence, Milestone 2 endpoints, Access Control, and PDF Generation', async () => {
   const uniqueEmailA = `taxuser_a_${Date.now()}@example.in`;
   const uniqueEmailB = `taxuser_b_${Date.now()}@example.in`;
+
+  // 0. Public deductions catalog endpoint
+  const catRes = await fetch(`${baseUrl}/api/tax/deductions?tax_year=FY+2025-26`);
+  assert.equal(catRes.status, 200);
+  const catData = (await catRes.json()) as {
+    success: boolean;
+    tax_year: string;
+    categories: Array<{ section: string }>;
+  };
+  assert.equal(catData.success, true);
+  assert.equal(catData.tax_year, 'FY 2025-26');
+  assert.ok(catData.categories.length >= 9);
 
   // 1. Unauthenticated protected route must return 401
   const unauthRes = await fetch(`${baseUrl}/api/tax/history`);
@@ -47,6 +59,34 @@ test('Auth, Income CRUD, Calculation persistence, Access Control, and PDF Genera
     body: JSON.stringify({ email: uniqueEmailA, password: 'WrongPassword' }),
   });
   assert.equal(badLogin.status, 401);
+
+  // 3b. Invalid tax inputs return 400 structured errors
+  const badTaxCalc = await fetch(`${baseUrl}/api/tax/calculate`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${dataA.token}`,
+    },
+    body: JSON.stringify({
+      financialYear: 'FY 2025-26',
+      grossSalary: -5000,
+    }),
+  });
+  assert.equal(badTaxCalc.status, 400);
+
+  const unsupportedCatCalc = await fetch(`${baseUrl}/api/tax/calculate`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${dataA.token}`,
+    },
+    body: JSON.stringify({
+      financialYear: 'FY 2025-26',
+      incomeCategory: 'crypto_vda',
+      grossSalary: 1000000,
+    }),
+  });
+  assert.equal(unsupportedCatCalc.status, 400);
 
   // 4. Create & Update Income record for User A
   const incRes = await fetch(`${baseUrl}/api/income`, {
@@ -127,7 +167,7 @@ test('Auth, Income CRUD, Calculation persistence, Access Control, and PDF Genera
   const optData = (await optRes.json()) as { optimisationOpportunities: Array<{ section: string }> };
   assert.ok(optData.optimisationOpportunities.length > 0);
 
-  // 5. Calculate & Save Tax Calculation
+  // 5. Calculate & Save Tax Calculation (Milestone 2 JSON contract)
   const calcRes = await fetch(`${baseUrl}/api/tax/calculate`, {
     method: 'POST',
     headers: {
@@ -142,10 +182,70 @@ test('Auth, Income CRUD, Calculation persistence, Access Control, and PDF Genera
     }),
   });
   assert.equal(calcRes.status, 200);
-  const calcData = (await calcRes.json()) as { calculationId: number };
+  const calcData = (await calcRes.json()) as {
+    success: boolean;
+    tax_year: string;
+    recommended_regime: string;
+    potential_savings: number;
+    calculationId: number;
+    summary: { recommendedTaxRegime: string };
+  };
+  assert.equal(calcData.success, true);
+  assert.equal(calcData.tax_year, 'FY 2025-26');
   assert.ok(calcData.calculationId);
+  assert.ok(calcData.summary.recommendedTaxRegime);
 
-  // 6. Generate & Download real PDF report
+  // 5b. Compare & Summary & AI Recommendations endpoints
+  const cmpRes = await fetch(`${baseUrl}/api/tax/compare?calculationId=${calcData.calculationId}`, {
+    headers: { Authorization: `Bearer ${dataA.token}` },
+  });
+  assert.equal(cmpRes.status, 200);
+  const cmpData = (await cmpRes.json()) as { success: boolean; calculation_id: number };
+  assert.equal(cmpData.success, true);
+  assert.equal(cmpData.calculation_id, calcData.calculationId);
+
+  const sumRes = await fetch(`${baseUrl}/api/tax/summary/${calcData.calculationId}`, {
+    headers: { Authorization: `Bearer ${dataA.token}` },
+  });
+  assert.equal(sumRes.status, 200);
+  const sumData = (await sumRes.json()) as { success: boolean; summary: { taxYear: string } };
+  assert.equal(sumData.summary.taxYear, 'FY 2025-26');
+
+  const aiRecRes = await fetch(`${baseUrl}/api/ai/recommendations`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${dataA.token}`,
+    },
+    body: JSON.stringify({ calculationId: calcData.calculationId }),
+  });
+  assert.equal(aiRecRes.status, 200);
+  const aiRecData = (await aiRecRes.json()) as {
+    success: boolean;
+    recommendations: { unusedDeductionOpportunities: unknown[] };
+  };
+  assert.equal(aiRecData.success, true);
+  assert.ok(aiRecData.recommendations.unusedDeductionOpportunities.length > 0);
+
+  const emptyAskRes = await fetch(`${baseUrl}/api/ai/ask`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${dataA.token}`,
+    },
+    body: JSON.stringify({ question: '   ' }),
+  });
+  assert.equal(emptyAskRes.status, 400);
+
+  // 6. Direct calculation PDF & saved report PDF generation
+  const directPdfRes = await fetch(`${baseUrl}/api/tax/report/${calcData.calculationId}`, {
+    headers: { Authorization: `Bearer ${dataA.token}` },
+  });
+  assert.equal(directPdfRes.status, 200);
+  assert.equal(directPdfRes.headers.get('content-type'), 'application/pdf');
+  const directPdfBuf = Buffer.from(await directPdfRes.arrayBuffer());
+  assert.equal(directPdfBuf.subarray(0, 4).toString('utf8'), '%PDF');
+
   const repRes = await fetch(`${baseUrl}/api/reports/generate`, {
     method: 'POST',
     headers: {
@@ -155,7 +255,8 @@ test('Auth, Income CRUD, Calculation persistence, Access Control, and PDF Genera
     body: JSON.stringify({ calculationId: calcData.calculationId }),
   });
   assert.equal(repRes.status, 201);
-  const repData = (await repRes.json()) as { report: { id: number } };
+  const repData = (await repRes.json()) as { report: { id: number; file_size_bytes: number } };
+  assert.ok(repData.report.file_size_bytes > 0);
 
   const pdfRes = await fetch(`${baseUrl}/api/reports/${repData.report.id}/pdf`, {
     headers: { Authorization: `Bearer ${dataA.token}` },
@@ -177,7 +278,7 @@ test('Auth, Income CRUD, Calculation persistence, Access Control, and PDF Genera
   });
   assert.equal(delDed.status, 200);
 
-  // 7. Register User B and verify User B cannot delete User A's calculation (user-level isolation)
+  // 7. Register User B and verify User B cannot access/delete User A's records (user-level isolation)
   const regB = await fetch(`${baseUrl}/api/auth/register`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
@@ -189,6 +290,16 @@ test('Auth, Income CRUD, Calculation persistence, Access Control, and PDF Genera
   });
   assert.equal(regB.status, 201);
   const dataB = (await regB.json()) as { token: string };
+
+  const crossSummary = await fetch(`${baseUrl}/api/tax/summary/${calcData.calculationId}`, {
+    headers: { Authorization: `Bearer ${dataB.token}` },
+  });
+  assert.equal(crossSummary.status, 404);
+
+  const crossPdf = await fetch(`${baseUrl}/api/tax/report/${calcData.calculationId}`, {
+    headers: { Authorization: `Bearer ${dataB.token}` },
+  });
+  assert.equal(crossPdf.status, 404);
 
   const crossDelete = await fetch(`${baseUrl}/api/tax/history/${calcData.calculationId}`, {
     method: 'DELETE',

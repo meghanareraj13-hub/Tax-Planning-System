@@ -1,7 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { Bot, Send, Trash2, User } from 'lucide-react';
+import { Bot, Send, Sparkles, Trash2, User } from 'lucide-react';
 import { useApp } from '../context/AppContext.tsx';
-import { AIMessageItem, api } from '../services/api.ts';
+import { AIMessageItem, AIRecommendationsResponse, api } from '../services/api.ts';
 import { formatInr } from '../utils/format.ts';
 
 const STARTER_QUESTIONS = [
@@ -17,6 +17,8 @@ export default function AIAssistantPage() {
   const [input, setInput] = useState('');
   const [loadingHistory, setLoadingHistory] = useState(true);
   const [sending, setSending] = useState(false);
+  const [loadingPlan, setLoadingPlan] = useState(false);
+  const [planData, setPlanData] = useState<AIRecommendationsResponse | null>(null);
   const [error, setError] = useState('');
   const bottomRef = useRef<HTMLDivElement | null>(null);
 
@@ -84,6 +86,20 @@ export default function AIAssistantPage() {
     setMessages([]);
   }
 
+  async function handleGeneratePlan() {
+    if (loadingPlan) return;
+    setError('');
+    setLoadingPlan(true);
+    try {
+      const res = await api.getAiRecommendations(latestCalc?.id);
+      setPlanData(res);
+    } catch (err) {
+      setError((err as Error).message);
+    } finally {
+      setLoadingPlan(false);
+    }
+  }
+
   return (
     <div className="space-y-6 max-w-4xl mx-auto">
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
@@ -98,16 +114,73 @@ export default function AIAssistantPage() {
           </p>
         </div>
 
-        {messages.length > 0 && (
-          <button
-            onClick={handleClear}
-            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-300 bg-white text-xs font-medium text-slate-700 hover:bg-slate-50 cursor-pointer self-start"
-          >
-            <Trash2 className="w-3.5 h-3.5" />
-            Clear Chat
-          </button>
-        )}
+        <div className="flex flex-wrap items-center gap-2 self-start">
+          {latestCalc && (
+            <button
+              onClick={handleGeneratePlan}
+              disabled={loadingPlan}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-indigo-900 text-white text-xs font-medium hover:bg-indigo-800 cursor-pointer disabled:opacity-50"
+            >
+              <Sparkles className="w-3.5 h-3.5" />
+              {loadingPlan ? 'Generating Plan...' : 'Personalized Tax Plan'}
+            </button>
+          )}
+          {messages.length > 0 && (
+            <button
+              onClick={handleClear}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-300 bg-white text-xs font-medium text-slate-700 hover:bg-slate-50 cursor-pointer"
+            >
+              <Trash2 className="w-3.5 h-3.5" />
+              Clear Chat
+            </button>
+          )}
+        </div>
       </div>
+
+      {planData && (
+        <div className="bg-white border border-slate-200 rounded-xl p-5 space-y-3 text-xs">
+          <div className="flex items-center justify-between border-b border-slate-100 pb-2">
+            <div>
+              <h2 className="font-display text-sm font-semibold text-slate-900">
+                Personalized Tax Saving Plan ({planData.tax_year})
+              </h2>
+              <p className="text-slate-500">
+                Recommended: {planData.recommendations.recommendedRegimeLabel} · Potential savings{' '}
+                <span className="font-mono font-semibold text-emerald-700">
+                  {formatInr(planData.recommendations.estimatedSavings)}
+                </span>
+              </p>
+            </div>
+            <button
+              onClick={() => setPlanData(null)}
+              className="text-slate-400 hover:text-slate-700 cursor-pointer"
+            >
+              Dismiss
+            </button>
+          </div>
+          {planData.ai_explanation ? (
+            <div className="whitespace-pre-wrap text-slate-700 leading-relaxed bg-slate-50 border border-slate-200 rounded-lg p-3.5">
+              {planData.ai_explanation}
+            </div>
+          ) : planData.ai_error ? (
+            <p className="text-amber-800 bg-amber-50 border border-amber-200 rounded-lg p-3">
+              AI narrative unavailable ({planData.ai_error}). Deterministic deduction headroom is shown below.
+            </p>
+          ) : null}
+          {planData.recommendations.unusedDeductionOpportunities.length > 0 && (
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+              {planData.recommendations.unusedDeductionOpportunities.slice(0, 4).map((opp) => (
+                <div key={opp.section} className="p-3 rounded-lg border border-slate-200">
+                  <p className="font-semibold text-slate-900">
+                    {opp.section} — {opp.title}
+                  </p>
+                  <p className="text-slate-600 mt-1">{opp.recommendation}</p>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
 
       {/* Chat Container */}
       <div className="bg-white border border-slate-200 rounded-xl flex flex-col h-[560px]">

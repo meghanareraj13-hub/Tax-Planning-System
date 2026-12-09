@@ -878,6 +878,8 @@ export function calculateTaxes(rawInput: Partial<TaxInput>): TaxCalculationOutpu
   return {
     financialYear: input.financialYear,
     assessmentYear: rules.assessmentYear,
+    ruleVersion: rules.ruleVersion,
+    sourceReferences: rules.sourceReferences,
     incomeSummary: {
       salaryGross: input.grossSalary,
       housePropertyOld: oldRegime.housePropertyNet,

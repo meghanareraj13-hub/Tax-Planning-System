@@ -150,3 +150,58 @@ ${contextSummary}`;
   }
   return text;
 }
+
+export async function generatePersonalizedRecommendations(params: {
+  latestCalculation: TaxCalculationOutput;
+  deterministicRecommendations: Record<string, unknown>;
+  profile: {
+    ageGroup: string;
+    employmentType: string;
+    isMetro: boolean;
+    defaultFy: string;
+  };
+}): Promise<string> {
+  const ai = getAiClient();
+
+  const systemInstruction = `You are an Indian Income Tax Planning Advisor embedded inside the Tax Saving Assistant application.
+
+YOUR ROLE:
+Explain and personalise the verified deterministic calculation and recommendation data provided below.
+
+STRICT RULES:
+1. Never invent tax slab rates, statutory deduction limits, or recompute tax figures differently from the deterministic engine output.
+2. Clearly structure your answer into two parts:
+   (A) Verified Statutory Rules & Deterministic Summary
+   (B) General Educational Planning Suggestions & Missing Information
+3. Never recommend purchasing financial/insurance products solely for tax deductions.
+4. End with a brief educational planning disclaimer.`;
+
+  const prompt = `Taxpayer Profile:\n${JSON.stringify(params.profile, null, 2)}\n\nDeterministic Recommendations:\n${JSON.stringify(params.deterministicRecommendations, null, 2)}\n\nDeterministic Summary:\n${JSON.stringify(
+    {
+      financialYear: params.latestCalculation.financialYear,
+      assessmentYear: params.latestCalculation.assessmentYear,
+      ruleVersion: params.latestCalculation.ruleVersion,
+      incomeSummary: params.latestCalculation.incomeSummary,
+      oldRegimeTax: params.latestCalculation.oldRegime.finalTaxLiability,
+      newRegimeTax: params.latestCalculation.newRegime.finalTaxLiability,
+      recommendedRegime: params.latestCalculation.recommendedRegime,
+      taxSavings: params.latestCalculation.taxSavings,
+    },
+    null,
+    2
+  )}`;
+
+  const response = await ai.models.generateContent({
+    model: 'gemini-4-hydrogen',
+    contents: prompt,
+    config: {
+      systemInstruction,
+    },
+  });
+
+  const text = response.text?.trim();
+  if (!text) {
+    throw new Error('Gemini returned an empty response. Please try again.');
+  }
+  return text;
+}

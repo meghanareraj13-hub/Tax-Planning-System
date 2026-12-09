@@ -10,6 +10,8 @@ export interface TaxSlab {
 export interface FinancialYearRules {
   financialYear: FinancialYear;
   assessmentYear: string;
+  ruleVersion: string;
+  sourceReferences: string[];
   oldRegime: {
     standardDeduction: number;
     professionalTaxCap: number;
@@ -50,6 +52,11 @@ export const TAX_RULES_BY_FY: Record<FinancialYear, FinancialYearRules> = {
   'FY 2024-25': {
     financialYear: 'FY 2024-25',
     assessmentYear: 'AY 2025-26',
+    ruleVersion: '2024.2-FA2-2024',
+    sourceReferences: [
+      'Finance (No. 2) Act, 2024 — Section 115BAC(1A) New Regime Slabs & Standard Deduction (₹75,000)',
+      'Income-tax Act, 1961 — Sections 10(13A), 16(ia), 24(b), 71(3A), 80C, 80CCD(1B), 80CCD(2), 80D, 80E, 80G, 80TTA, 80TTB, 87A',
+    ],
     oldRegime: {
       standardDeduction: 50000,
       professionalTaxCap: 2500,
@@ -124,6 +131,11 @@ export const TAX_RULES_BY_FY: Record<FinancialYear, FinancialYearRules> = {
   'FY 2025-26': {
     financialYear: 'FY 2025-26',
     assessmentYear: 'AY 2026-27',
+    ruleVersion: '2025.1-FA-2025',
+    sourceReferences: [
+      'Finance Act, 2025 — Revised Section 115BAC(1A) Slabs & Section 87A Rebate (₹60,000 up to ₹12,00,000)',
+      'Income-tax Act, 1961 — Sections 10(13A), 16(ia), 24(b), 71(3A), 80C, 80CCD(1B), 80CCD(2), 80D, 80E, 80G, 80TTA, 80TTB',
+    ],
     oldRegime: {
       standardDeduction: 50000,
       professionalTaxCap: 2500,
