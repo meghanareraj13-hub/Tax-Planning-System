@@ -31,6 +31,7 @@ def check_rate_limit(user_id: int) -> bool:
 
 def _get_client() -> genai.Client:
     api_key = os.environ.get("GEMINI_API_KEY", "").strip()
+    print("Gemini key available at request time:", bool(api_key))
     if not api_key or api_key == "MY_GEMINI_API_KEY":
         raise GeminiServiceError(
             "GEMINI_API_KEY is not configured in environment variables.",
@@ -38,7 +39,7 @@ def _get_client() -> genai.Client:
         )
     return genai.Client(
         api_key=api_key,
-        httpOptions={"headers": {"User-Agent": "aistudio-build"}},
+        http_options={"headers": {"User-Agent": "aistudio-build"}},
     )
 
 
@@ -64,7 +65,7 @@ def generate_tax_advice(
 
     try:
         response = client.models.generate_content(
-            model="gemini-4-hydrogen",
+            model="gemini-2.5-flash",
             contents=full_prompt,
             config=types.GenerateContentConfig(system_instruction=system_instruction),
         )

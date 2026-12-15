@@ -613,28 +613,43 @@ def clear_ai_history():
     return jsonify({"cleared": True})
 
 
+
 def _handle_ai_question():
+   
     data = _get_json_body()
     if data is None:
         return jsonify({"success": False, "error": "Invalid or missing JSON payload."}), 400
+
     question = sanitize_text(data.get("question") or data.get("message") or "", 2000)
     if not question:
         return jsonify({"success": False, "error": "Please enter a question."}), 400
+
     if not check_rate_limit(g.current_user.id):
-        return jsonify({"success": False, "error": "Rate limit exceeded. Please wait before asking again."}), 429
+        return jsonify({
+            "success": False,
+            "error": "Rate limit exceeded. Please wait before asking again."
+        }), 429
 
     calc_id_param = data.get("calculationId") or data.get("calculation_id")
+
     if calc_id_param is not None:
         try:
-            latest = TaxCalculation.query.filter_by(id=int(calc_id_param), user_id=g.current_user.id).first()
+            latest = TaxCalculation.query.filter_by(
+                id=int(calc_id_param),
+                user_id=g.current_user.id
+            ).first()
         except (TypeError, ValueError):
             return jsonify({"success": False, "error": "Invalid calculationId."}), 400
+
         if not latest:
             return jsonify({"success": False, "error": "Calculation not found."}), 404
     else:
-        latest = TaxCalculation.query.filter_by(user_id=g.current_user.id).order_by(TaxCalculation.id.desc()).first()
+        latest = TaxCalculation.query.filter_by(
+            user_id=g.current_user.id
+        ).order_by(TaxCalculation.id.desc()).first()
 
     latest_calc = json.loads(latest.result_json) if latest else None
+
     p = g.current_user.profile
     profile_ctx = {
         "ageGroup": p.age_group if p else "below60",
@@ -642,6 +657,7 @@ def _handle_ai_question():
         "isMetro": p.is_metro if p else True,
         "defaultFy": p.default_fy if p else "FY 2025-26",
     }
+
     history = [
         {"role": r.role, "message": r.message}
         for r in AIConversation.query.filter_by(user_id=g.current_user.id)
@@ -651,25 +667,55 @@ def _handle_ai_question():
     ][::-1]
 
     try:
-        reply = generate_tax_advice(question, history, latest_calc, profile_ctx)
+        print("AI DEBUG: Calling Gemini...")
+        reply = generate_tax_advice(
+            question, history, latest_calc, profile_ctx
+        )
+        print("AI DEBUG: Gemini response received.")
+
     except GeminiServiceError as exc:
-        return jsonify({"success": False, "error": str(exc)}), exc.status_code
+        print("AI DEBUG ERROR:", str(exc))
+        return jsonify({
+            "success": False,
+            "error": str(exc)
+        }), exc.status_code
+
+    except Exception:
+        import traceback
+        traceback.print_exc()
+        return jsonify({
+            "success": False,
+            "error": "Unexpected AI backend error. Check Flask terminal."
+        }), 500
 
     ctx_id = latest.id if latest else None
-    db.session.add(AIConversation(user_id=g.current_user.id, role="user", message=question, context_calculation_id=ctx_id))
-    assistant_msg = AIConversation(
-        user_id=g.current_user.id, role="assistant", message=reply, context_calculation_id=ctx_id
+
+    db.session.add(
+        AIConversation(
+            user_id=g.current_user.id,
+            role="user",
+            message=question,
+            context_calculation_id=ctx_id
+        )
     )
+
+    assistant_msg = AIConversation(
+        user_id=g.current_user.id,
+        role="assistant",
+        message=reply,
+        context_calculation_id=ctx_id
+    )
+
     db.session.add(assistant_msg)
     db.session.commit()
-    return jsonify({"success": True, "reply": reply, "answer": reply, "messageId": assistant_msg.id, "usedCalculationId": ctx_id})
 
-
-@api_bp.post("/ai/chat")
-@require_auth
-def ai_chat():
-    return _handle_ai_question()
-
+    return jsonify({
+        "success": True,
+        "reply": reply,
+        "answer": reply,
+        "messageId": assistant_msg.id,
+        "usedCalculationId": ctx_id
+    })
 
 @api_bp.post("/ai/ask")
 @require_auth

@@ -13,11 +13,13 @@ export function getAuthToken(): string | null {
   return authToken;
 }
 
+
 async function request<T>(path: string, options: RequestInit = {}): Promise<T> {
   const headers: Record<string, string> = {
     'Content-Type': 'application/json',
     ...((options.headers as Record<string, string>) || {}),
   };
+
   if (authToken) {
     headers.Authorization = `Bearer ${authToken}`;
   }
@@ -28,20 +30,31 @@ async function request<T>(path: string, options: RequestInit = {}): Promise<T> {
   });
 
   const contentType = res.headers.get('content-type') || '';
+
   if (!res.ok) {
     let errorMsg = `Request failed (${res.status})`;
+
     if (contentType.includes('application/json')) {
       const data = await res.json().catch(() => ({}));
-      if (data?.error) errorMsg = data.error;
+      errorMsg = data?.error || data?.message || errorMsg;
+    } else {
+      const text = await res.text().catch(() => '');
+      if (text) {
+        errorMsg = `${errorMsg}: ${text.slice(0, 300)}`;
+      }
     }
+
+    console.error(`API Error [${res.status}] ${path}:`, errorMsg);
     throw new Error(errorMsg);
   }
 
   if (contentType.includes('application/json')) {
     return (await res.json()) as T;
   }
+
   return {} as T;
 }
+
 
 export interface AuthUser {
   id: number;
