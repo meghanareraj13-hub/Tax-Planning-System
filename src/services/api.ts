@@ -1,8 +1,9 @@
+
 import { TaxCalculationOutput, TaxInput } from '../tax_engine/types.ts';
 
-const API_BASE = (import.meta.env.VITE_API_BASE_URL as string | undefined)?.replace(/\/$/, '') || '/api';
+const API_BASE = 'http://127.0.0.1:5000/api';
 
-// In-memory session token (never persisted to localStorage/sessionStorage)
+// In-memory session token
 let authToken: string | null = null;
 
 export function setAuthToken(token: string | null) {
@@ -13,8 +14,10 @@ export function getAuthToken(): string | null {
   return authToken;
 }
 
-
-async function request<T>(path: string, options: RequestInit = {}): Promise<T> {
+async function request<T>(
+  path: string,
+  options: RequestInit = {}
+): Promise<T> {
   const headers: Record<string, string> = {
     'Content-Type': 'application/json',
     ...((options.headers as Record<string, string>) || {}),
@@ -36,15 +39,15 @@ async function request<T>(path: string, options: RequestInit = {}): Promise<T> {
 
     if (contentType.includes('application/json')) {
       const data = await res.json().catch(() => ({}));
-      errorMsg = data?.error || data?.message || errorMsg;
-    } else {
-      const text = await res.text().catch(() => '');
-      if (text) {
-        errorMsg = `${errorMsg}: ${text.slice(0, 300)}`;
+      if (data?.error) errorMsg = data.error;
+      else if (data?.message) errorMsg = data.message;
+      else if (data?.detail) {
+        errorMsg = typeof data.detail === 'string'
+          ? data.detail
+          : JSON.stringify(data.detail);
       }
     }
 
-    console.error(`API Error [${res.status}] ${path}:`, errorMsg);
     throw new Error(errorMsg);
   }
 
@@ -54,7 +57,6 @@ async function request<T>(path: string, options: RequestInit = {}): Promise<T> {
 
   return {} as T;
 }
-
 
 export interface AuthUser {
   id: number;
@@ -252,27 +254,36 @@ export const api = {
     });
   },
 
-  // Auth
-  register(payload: { fullName: string; email: string; password: string }) {
+  // Authentication
+  register(payload: {
+    fullName: string;
+    email: string;
+    password: string;
+  }) {
     return request<{ token: string; user: AuthUser }>('/auth/register', {
       method: 'POST',
       body: JSON.stringify(payload),
     });
   },
+
   login(payload: { email: string; password: string }) {
     return request<{ token: string; user: AuthUser }>('/auth/login', {
       method: 'POST',
       body: JSON.stringify(payload),
     });
   },
+
   logout() {
-    return request<{ message: string }>('/auth/logout', { method: 'POST' });
+    return request<{ message: string }>('/auth/logout', {
+      method: 'POST',
+    });
   },
 
   // Profile
   getProfile() {
     return request<{ profile: UserProfileData }>('/profile');
   },
+
   updateProfile(profile: Partial<UserProfileData>) {
     return request<{ profile: UserProfileData }>('/profile', {
       method: 'PUT',
@@ -284,42 +295,57 @@ export const api = {
   listIncome() {
     return request<{ records: SavedIncomeRecord[] }>('/income');
   },
+
   createIncome(payload: Partial<TaxInput> & { label: string }) {
     return request<{ record: SavedIncomeRecord }>('/income', {
       method: 'POST',
       body: JSON.stringify(payload),
     });
   },
+
   updateIncome(id: number, payload: Partial<TaxInput> & { label: string }) {
     return request<{ record: SavedIncomeRecord }>(`/income/${id}`, {
       method: 'PUT',
       body: JSON.stringify(payload),
     });
   },
+
   deleteIncome(id: number) {
-    return request<{ deleted: boolean }>(`/income/${id}`, { method: 'DELETE' });
+    return request<{ deleted: boolean }>(`/income/${id}`, {
+      method: 'DELETE',
+    });
   },
 
   // Deductions
   listDeductions() {
     return request<{ records: SavedDeductionRecord[] }>('/deductions');
   },
+
   createDeduction(payload: Partial<TaxInput> & { label: string }) {
     return request<{ record: SavedDeductionRecord }>('/deductions', {
       method: 'POST',
       body: JSON.stringify(payload),
     });
   },
+
   deleteDeduction(id: number) {
-    return request<{ deleted: boolean }>(`/deductions/${id}`, { method: 'DELETE' });
+    return request<{ deleted: boolean }>(`/deductions/${id}`, {
+      method: 'DELETE',
+    });
   },
 
-  // Tax Calculation & History
+  // Tax calculation and history
   getDeductionCatalog(taxYear?: string) {
-    const q = taxYear ? `?tax_year=${encodeURIComponent(taxYear)}` : '';
+    const q = taxYear
+      ? `?tax_year=${encodeURIComponent(taxYear)}`
+      : '';
+
     return request<DeductionCatalogResponse>(`/tax/deductions${q}`);
   },
-  calculateTax(payload: Partial<TaxInput> & { title?: string; save?: boolean }) {
+
+  calculateTax(
+    payload: Partial<TaxInput> & { title?: string; save?: boolean }
+  ) {
     return request<{
       success?: boolean;
       calculationId: number | null;
@@ -331,8 +357,12 @@ export const api = {
       body: JSON.stringify(payload),
     });
   },
+
   compareRegimes(calculationId?: number) {
-    const q = calculationId ? `?calculationId=${calculationId}` : '';
+    const q = calculationId
+      ? `?calculationId=${calculationId}`
+      : '';
+
     return request<{
       success: boolean;
       calculation_id: number;
@@ -344,36 +374,54 @@ export const api = {
       calculation: TaxCalculationOutput;
     }>(`/tax/compare${q}`);
   },
+
   getTaxSummary(calculationId: number) {
     return request<TaxSummaryResponse>(`/tax/summary/${calculationId}`);
   },
+
   getTaxHistory() {
     return request<{ calculations: SavedCalculation[] }>('/tax/history');
   },
+
   deleteCalculation(id: number) {
-    return request<{ deleted: boolean }>(`/tax/history/${id}`, { method: 'DELETE' });
+    return request<{ deleted: boolean }>(`/tax/history/${id}`, {
+      method: 'DELETE',
+    });
   },
 
   // AI Advisor
   getAiHistory() {
     return request<{ messages: AIMessageItem[] }>('/ai/history');
   },
+
   clearAiHistory() {
-    return request<{ cleared: boolean }>('/ai/history', { method: 'DELETE' });
+    return request<{ cleared: boolean }>('/ai/history', {
+      method: 'DELETE',
+    });
   },
+
   sendAiMessage(message: string, calculationId?: number) {
-    return request<{ reply: string; answer?: string; messageId: number; usedCalculationId: number | null }>(
-      '/ai/ask',
-      {
-        method: 'POST',
-        body: JSON.stringify({ question: message, message, calculationId }),
-      }
-    );
+    return request<{
+      reply: string;
+      answer?: string;
+      messageId: number;
+      usedCalculationId: number | null;
+    }>('/ai/ask', {
+      method: 'POST',
+      body: JSON.stringify({
+        question: message,
+        message,
+        calculationId,
+      }),
+    });
   },
+
   getAiRecommendations(calculationId?: number) {
     return request<AIRecommendationsResponse>('/ai/recommendations', {
       method: 'POST',
-      body: JSON.stringify(calculationId ? { calculationId } : {}),
+      body: JSON.stringify(
+        calculationId ? { calculationId } : {}
+      ),
     });
   },
 
@@ -381,44 +429,78 @@ export const api = {
   listReports() {
     return request<{ reports: GeneratedReportItem[] }>('/reports');
   },
-  generateReport(payload: { calculationId: number; reportTitle?: string }) {
+
+  generateReport(payload: {
+    calculationId: number;
+    reportTitle?: string;
+  }) {
     return request<{ report: GeneratedReportItem }>('/reports/generate', {
       method: 'POST',
       body: JSON.stringify(payload),
     });
   },
+
   deleteReport(id: number) {
-    return request<{ deleted: boolean }>(`/reports/${id}`, { method: 'DELETE' });
+    return request<{ deleted: boolean }>(`/reports/${id}`, {
+      method: 'DELETE',
+    });
   },
-  async downloadCalculationPdf(calculationId: number, filename = `tax_calculation_${calculationId}`) {
+
+  async downloadCalculationPdf(
+    calculationId: number,
+    filename = `tax_calculation_${calculationId}`
+  ) {
     const headers: Record<string, string> = {};
-    if (authToken) headers.Authorization = `Bearer ${authToken}`;
-    const res = await fetch(`${API_BASE}/tax/report/${calculationId}`, { headers });
+
+    if (authToken) {
+      headers.Authorization = `Bearer ${authToken}`;
+    }
+
+    const res = await fetch(
+      `${API_BASE}/tax/report/${calculationId}`,
+      { headers }
+    );
+
     if (!res.ok) {
       throw new Error('Failed to download calculation PDF report.');
     }
+
     const blob = await res.blob();
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
+
     a.href = url;
     a.download = `${filename.replace(/[^a-zA-Z0-9_-]+/g, '_')}.pdf`;
+
     document.body.appendChild(a);
     a.click();
     a.remove();
     URL.revokeObjectURL(url);
   },
+
   async downloadReportPdf(reportId: number, filename: string) {
     const headers: Record<string, string> = {};
-    if (authToken) headers.Authorization = `Bearer ${authToken}`;
-    const res = await fetch(`${API_BASE}/reports/${reportId}/pdf`, { headers });
+
+    if (authToken) {
+      headers.Authorization = `Bearer ${authToken}`;
+    }
+
+    const res = await fetch(
+      `${API_BASE}/reports/${reportId}/pdf`,
+      { headers }
+    );
+
     if (!res.ok) {
       throw new Error('Failed to download PDF report.');
     }
+
     const blob = await res.blob();
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
+
     a.href = url;
     a.download = `${filename.replace(/[^a-zA-Z0-9_-]+/g, '_')}.pdf`;
+
     document.body.appendChild(a);
     a.click();
     a.remove();

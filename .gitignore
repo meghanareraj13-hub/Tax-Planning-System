@@ -18,3 +18,7 @@ venv/
 backend/instance/
 backend/generated_reports/
 generated_reports/
+
+backend_old/
+
+*.backup
