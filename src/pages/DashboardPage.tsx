@@ -48,7 +48,7 @@ export default function DashboardPage({ onNavigate }: DashboardPageProps) {
           No tax calculations saved yet
         </h2>
         <p className="text-sm text-slate-600 mt-2 leading-relaxed">
-          Enter your salary, house property, or business income and eligible deductions to compute your exact Old vs New Tax Regime liabilities. All dashboard figures are computed strictly from your saved inputs.
+          Enter your salary, house property, or business income and eligible deductions to calculate estimated Old vs New Tax Regime liabilities. Dashboard figures are based on your saved inputs and are illustrative.
         </p>
         <div className="mt-6 flex flex-wrap justify-center gap-3">
           <button
@@ -81,8 +81,12 @@ export default function DashboardPage({ onNavigate }: DashboardPageProps) {
     },
     {
       metric: 'Deductions',
-      Old: res.oldRegime.deductionsTotal + res.oldRegime.exemptionsTotal,
-      New: res.newRegime.deductionsTotal,
+      Old:
+        res.oldRegime.deductionsTotal +
+        res.oldRegime.exemptionsTotal +
+        res.oldRegime.standardDeduction +
+        res.oldRegime.professionalTaxDeduction,
+      New: res.newRegime.deductionsTotal + res.newRegime.standardDeduction,
     },
     {
       metric: 'Final Tax',
@@ -99,7 +103,35 @@ export default function DashboardPage({ onNavigate }: DashboardPageProps) {
     { name: 'Other Income', value: res.incomeSummary.otherIncomeTotal },
   ].filter((d) => d.value > 0);
 
-  const activeDeductions = res.oldRegime.deductionBreakdown.filter((d) => d.allowed > 0);
+  const activeDeductions = [
+    ...res.oldRegime.deductionBreakdown
+      .filter((d) => d.allowed > 0)
+      .map((d) => ({
+        section: d.section,
+        allowed: d.allowed,
+        limit: d.limit,
+      })),
+    {
+      section: 'Standard Deduction',
+      allowed: res.oldRegime.standardDeduction,
+      limit: null,
+    },
+    {
+      section: 'HRA Exemption',
+      allowed: res.oldRegime.hraExemption,
+      limit: null,
+    },
+    {
+      section: 'LTA Exemption',
+      allowed: res.oldRegime.ltaExemption,
+      limit: null,
+    },
+    {
+      section: 'Professional Tax',
+      allowed: res.oldRegime.professionalTaxDeduction,
+      limit: null,
+    },
+  ].filter((d) => d.allowed > 0);
 
   return (
     <div className="space-y-8">
@@ -142,6 +174,11 @@ export default function DashboardPage({ onNavigate }: DashboardPageProps) {
           </div>
         </div>
       )}
+
+      {/* Illustrative estimate notice */}
+      <div className="rounded-lg border border-blue-200 bg-blue-50 px-4 py-3 text-xs text-blue-900">
+        Tax figures and savings shown here are estimates for planning and educational purposes. They are not an official tax computation or professional tax advice.
+      </div>
 
       {/* 6 Primary Metrics Grid */}
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-5">
@@ -201,10 +238,18 @@ export default function DashboardPage({ onNavigate }: DashboardPageProps) {
         <div className="bg-white border border-slate-200 rounded-xl p-5">
           <p className="text-xs font-medium text-slate-500">Old Regime Deductions + Exemptions</p>
           <p className="font-mono text-2xl font-bold text-indigo-900 tabular-nums mt-2">
-            {formatInr(res.oldRegime.deductionsTotal + res.oldRegime.exemptionsTotal)}
+            {formatInr(
+              res.oldRegime.deductionsTotal +
+                res.oldRegime.exemptionsTotal +
+                res.oldRegime.standardDeduction +
+                res.oldRegime.professionalTaxDeduction
+            )}
           </p>
           <p className="text-xs text-slate-500 mt-1">
-            New Regime allowed: <span className="font-mono">{formatInr(res.newRegime.deductionsTotal + res.newRegime.standardDeduction)}</span>
+            New Regime allowed:{' '}
+            <span className="font-mono">
+              {formatInr(res.newRegime.deductionsTotal + res.newRegime.standardDeduction)}
+            </span>
           </p>
         </div>
       </div>
@@ -298,7 +343,7 @@ export default function DashboardPage({ onNavigate }: DashboardPageProps) {
         <div className="lg:col-span-5 bg-white border border-slate-200 rounded-xl p-6">
           <div className="flex items-center justify-between mb-4">
             <h2 className="font-display text-base font-semibold text-slate-900">
-              Deduction Utilisation (Old Regime)
+              Deductions &amp; Exemptions (Old Regime)
             </h2>
             <button
               onClick={() => onNavigate('optimisation')}
@@ -309,7 +354,7 @@ export default function DashboardPage({ onNavigate }: DashboardPageProps) {
           </div>
           {activeDeductions.length === 0 ? (
             <p className="text-xs text-slate-500">
-              No Chapter VI-A deductions claimed in this calculation.
+              No deductions or exemptions have been recorded in this calculation.
             </p>
           ) : (
             <div className="divide-y divide-slate-100">
@@ -318,7 +363,11 @@ export default function DashboardPage({ onNavigate }: DashboardPageProps) {
                   <div>
                     <p className="font-medium text-slate-900">{d.section}</p>
                     <p className="text-slate-500">
-                      Limit: {d.limit ? formatInr(d.limit) : 'Actual interest'}
+                      {d.limit
+                        ? `Limit: ${formatInr(d.limit)}`
+                        : d.section === 'Standard Deduction'
+                        ? 'Allowed amount'
+                        : 'Recorded amount'}
                     </p>
                   </div>
                   <span className="font-mono font-semibold text-slate-900 tabular-nums">

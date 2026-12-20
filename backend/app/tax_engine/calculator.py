@@ -143,6 +143,8 @@ def compute_old_regime(inp: Dict[str, Any]) -> Dict[str, Any]:
         if salaried
         else 0
     )
+    # Salary deductions only; HRA and LTA exemptions are tracked separately.
+    total_salary_reductions = standard_deduction + prof_tax
     net_salary = max(0, rem_salary - standard_deduction - prof_tax)
 
     self_occupied_loss = -min(inp["selfOccupiedLoanInterest"], old_rules["self_occupied_hp_interest_cap"])
@@ -198,6 +200,7 @@ def compute_old_regime(inp: Dict[str, Any]) -> Dict[str, Any]:
         "regimeLabel": "Old Tax Regime",
         "grossIncome": gross_income,
         "exemptionsTotal": hra_exemption + lta_exemption,
+        "totalSalaryReductions": total_salary_reductions,
         "standardDeduction": standard_deduction,
         "hraExemption": hra_exemption,
         "ltaExemption": lta_exemption,
@@ -233,6 +236,7 @@ def compute_new_regime(inp: Dict[str, Any]) -> Dict[str, Any]:
     salaried = inp["employmentType"] in ("salaried", "pensioner")
 
     standard_deduction = min(inp["grossSalary"], new_rules["standard_deduction"]) if salaried else 0
+    total_salary_reductions = standard_deduction
     net_salary = max(0, inp["grossSalary"] - standard_deduction)
 
     let_out_net = 0
@@ -292,6 +296,7 @@ def compute_new_regime(inp: Dict[str, Any]) -> Dict[str, Any]:
         "regimeLabel": "New Tax Regime (u/s 115BAC)",
         "grossIncome": gross_income,
         "exemptionsTotal": 0,
+        "totalSalaryReductions": total_salary_reductions,
         "standardDeduction": standard_deduction,
         "hraExemption": 0,
         "ltaExemption": 0,

@@ -13,48 +13,134 @@ export function getAuthToken(): string | null {
   return authToken;
 }
 
+export class ApiClientError extends Error {
+  statusCode: number;
+  fieldErrors?: Record<string, string>;
+
+  constructor(
+    message: string,
+    statusCode = 0,
+    fieldErrors?: Record<string, string>,
+    cause?: unknown
+  ) {
+    super(message, cause !== undefined ? { cause } : undefined);
+    this.name = 'ApiClientError';
+    this.statusCode = statusCode;
+    if (fieldErrors && Object.keys(fieldErrors).length > 0) {
+      this.fieldErrors = fieldErrors;
+    }
+  }
+}
+
+export function getErrorMessage(
+  err: unknown,
+  fallback = 'An unexpected error occurred. Please try again.'
+): string {
+  if (err instanceof Error && err.message.trim()) {
+    return err.message.trim();
+  }
+  return fallback;
+}
+
+const GENERIC_NETWORK_MESSAGES = new Set([
+  'Failed to fetch',
+  'fetch failed',
+  'Load failed',
+  'NetworkError when attempting to fetch resource.',
+]);
+
+async function performFetch(url: string, options: RequestInit = {}): Promise<Response> {
+  try {
+    return await fetch(url, options);
+  } catch (err) {
+    if (err instanceof DOMException && err.name === 'AbortError') {
+      throw new ApiClientError(
+        'Request timed out or was cancelled. Please try again.',
+        0,
+        undefined,
+        err
+      );
+    }
+    const rawDetail = err instanceof Error ? err.message.trim() : '';
+    const hasSafeSpecificDetail =
+      Boolean(rawDetail) &&
+      !GENERIC_NETWORK_MESSAGES.has(rawDetail) &&
+      !/https?:\/\//i.test(rawDetail);
+    const message = hasSafeSpecificDetail
+      ? `Unable to reach the server (${rawDetail}). Please check your connection and try again.`
+      : 'Unable to reach the server. Please check your connection and try again.';
+    throw new ApiClientError(message, 0, undefined, err);
+  }
+}
+
+async function parseApiErrorResponse(
+  res: Response,
+  fallbackMessage: string
+): Promise<ApiClientError> {
+  const contentType = res.headers.get('content-type') || '';
+  if (!contentType.includes('application/json')) {
+    return new ApiClientError(fallbackMessage, res.status);
+  }
+
+  const data = (await res.json().catch(() => null)) as {
+    error?: unknown;
+    message?: unknown;
+    errors?: unknown;
+  } | null;
+
+  const fieldErrors: Record<string, string> = {};
+  if (data?.errors && typeof data.errors === 'object' && !Array.isArray(data.errors)) {
+    for (const [key, value] of Object.entries(data.errors as Record<string, unknown>)) {
+      if (typeof value === 'string' && value.trim()) {
+        fieldErrors[key] = value.trim();
+      }
+    }
+  }
+
+  const baseMessage =
+    typeof data?.error === 'string' && data.error.trim()
+      ? data.error.trim()
+      : typeof data?.message === 'string' && data.message.trim()
+      ? data.message.trim()
+      : Object.values(fieldErrors)[0] || fallbackMessage;
+
+  const extraFieldMessages = Object.values(fieldErrors).filter((msg) => msg !== baseMessage);
+  const fullMessage =
+    extraFieldMessages.length > 0
+      ? `${baseMessage} (${extraFieldMessages.join(' ')})`
+      : baseMessage;
+
+  return new ApiClientError(
+    fullMessage,
+    res.status,
+    Object.keys(fieldErrors).length > 0 ? fieldErrors : undefined
+  );
+}
 
 async function request<T>(path: string, options: RequestInit = {}): Promise<T> {
   const headers: Record<string, string> = {
     'Content-Type': 'application/json',
     ...((options.headers as Record<string, string>) || {}),
   };
-
   if (authToken) {
     headers.Authorization = `Bearer ${authToken}`;
   }
 
-  const res = await fetch(`${API_BASE}${path}`, {
+  const res = await performFetch(`${API_BASE}${path}`, {
     ...options,
     headers,
   });
 
   const contentType = res.headers.get('content-type') || '';
-
   if (!res.ok) {
-    let errorMsg = `Request failed (${res.status})`;
-
-    if (contentType.includes('application/json')) {
-      const data = await res.json().catch(() => ({}));
-      errorMsg = data?.error || data?.message || errorMsg;
-    } else {
-      const text = await res.text().catch(() => '');
-      if (text) {
-        errorMsg = `${errorMsg}: ${text.slice(0, 300)}`;
-      }
-    }
-
-    console.error(`API Error [${res.status}] ${path}:`, errorMsg);
-    throw new Error(errorMsg);
+    throw await parseApiErrorResponse(res, `Request failed (${res.status})`);
   }
 
   if (contentType.includes('application/json')) {
     return (await res.json()) as T;
   }
-
   return {} as T;
 }
-
 
 export interface AuthUser {
   id: number;
@@ -393,9 +479,9 @@ export const api = {
   async downloadCalculationPdf(calculationId: number, filename = `tax_calculation_${calculationId}`) {
     const headers: Record<string, string> = {};
     if (authToken) headers.Authorization = `Bearer ${authToken}`;
-    const res = await fetch(`${API_BASE}/tax/report/${calculationId}`, { headers });
+    const res = await performFetch(`${API_BASE}/tax/report/${calculationId}`, { headers });
     if (!res.ok) {
-      throw new Error('Failed to download calculation PDF report.');
+      throw await parseApiErrorResponse(res, 'Failed to download calculation PDF report.');
     }
     const blob = await res.blob();
     const url = URL.createObjectURL(blob);
@@ -403,16 +489,19 @@ export const api = {
     a.href = url;
     a.download = `${filename.replace(/[^a-zA-Z0-9_-]+/g, '_')}.pdf`;
     document.body.appendChild(a);
-    a.click();
-    a.remove();
-    URL.revokeObjectURL(url);
+    try {
+      a.click();
+    } finally {
+      a.remove();
+      URL.revokeObjectURL(url);
+    }
   },
   async downloadReportPdf(reportId: number, filename: string) {
     const headers: Record<string, string> = {};
     if (authToken) headers.Authorization = `Bearer ${authToken}`;
-    const res = await fetch(`${API_BASE}/reports/${reportId}/pdf`, { headers });
+    const res = await performFetch(`${API_BASE}/reports/${reportId}/pdf`, { headers });
     if (!res.ok) {
-      throw new Error('Failed to download PDF report.');
+      throw await parseApiErrorResponse(res, 'Failed to download PDF report.');
     }
     const blob = await res.blob();
     const url = URL.createObjectURL(blob);
@@ -420,8 +509,11 @@ export const api = {
     a.href = url;
     a.download = `${filename.replace(/[^a-zA-Z0-9_-]+/g, '_')}.pdf`;
     document.body.appendChild(a);
-    a.click();
-    a.remove();
-    URL.revokeObjectURL(url);
+    try {
+      a.click();
+    } finally {
+      a.remove();
+      URL.revokeObjectURL(url);
+    }
   },
 };

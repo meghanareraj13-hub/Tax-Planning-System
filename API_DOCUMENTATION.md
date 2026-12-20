@@ -4,9 +4,9 @@
 
 The Tax Saving Assistant provides REST APIs for Indian income tax calculation, Old vs New Tax Regime comparison, income and deduction management, AI-powered tax assistance, and PDF report generation.
 
-**Backend:** Python Flask + SQLAlchemy  
+**Backends:** Express (`server.ts`, same-origin `/api`) & Python Flask + SQLAlchemy (`backend/`, `http://127.0.0.1:5000/api`)  
 **Database:** SQLite  
-**API Base URL:** `http://127.0.0.1:5000/api`  
+**API Base URL:** `/api` (Express runtime) or `http://127.0.0.1:5000/api` (standalone Flask backend)  
 **Data Format:** JSON  
 **Authentication:** Bearer Token
 
@@ -298,8 +298,12 @@ The `calculationId` is optional. If omitted, the assistant uses the latest saved
   "reply": "Based on your saved calculation...",
   "answer": "Based on your saved calculation...",
   "messageId": 10,
-  "usedCalculationId": 1
+  "usedCalculationId": 1,
+  "usedIncomeRecordId": 2,
+  "usedFinancialYear": "FY 2025-26"
 }
+
+*Note: `usedIncomeRecordId` and `usedFinancialYear` are returned by the Flask backend when saved income context is used.*
 ```
 
 ### AI Recommendation Request
@@ -408,19 +412,13 @@ Error responses generally contain an `error` message. Tax validation errors can 
 
 ## 12. Running the Backend
 
-Open PowerShell and navigate to the backend directory:
+Navigate to the `backend/` directory in your project folder and activate your virtual environment, then run:
 
-```powershell
-cd C:\Users\HP\Downloads\tax-saving-assistant\backend
+```bash
+python run.py
 ```
 
-Start the Flask server:
-
-```powershell
-.\venv\Scripts\python.exe run.py
-```
-
-The backend API will be available at:
+The standalone Flask backend API will be available at:
 
 ```text
 http://127.0.0.1:5000/api
@@ -446,4 +444,4 @@ Expected response:
 
 The Tax Saving Assistant backend provides APIs for user authentication, profile management, income and deduction tracking, deterministic tax calculation, tax regime comparison, tax optimization, AI-powered assistance, calculation history, and PDF report generation.
 
-These APIs connect the React frontend with the Flask backend and support the application's tax planning workflow.
+These APIs connect the React frontend with both the Express (`server.ts`) and standalone Flask backends to support the application's tax planning workflow.

@@ -29,9 +29,20 @@ function getAiClient(): GoogleGenAI {
 const rateLimitMap = new Map<number, { count: number; windowStart: number }>();
 const RATE_LIMIT_WINDOW_MS = 60_000;
 const RATE_LIMIT_MAX_REQUESTS = 15;
+const AI_REQUEST_TIMEOUT_MS = 30_000;
+const DEFAULT_GEMINI_MODEL = 'gemini-4-hydrogen';
+
+function getGeminiModel(): string {
+  return process.env.GEMINI_MODEL?.trim() || DEFAULT_GEMINI_MODEL;
+}
 
 export function checkAiRateLimit(userId: number): { allowed: boolean; retryAfterSec?: number } {
   const now = Date.now();
+  for (const [id, item] of rateLimitMap.entries()) {
+    if (now - item.windowStart > RATE_LIMIT_WINDOW_MS) {
+      rateLimitMap.delete(id);
+    }
+  }
   const entry = rateLimitMap.get(userId);
   if (!entry || now - entry.windowStart > RATE_LIMIT_WINDOW_MS) {
     rateLimitMap.set(userId, { count: 1, windowStart: now });
@@ -43,6 +54,37 @@ export function checkAiRateLimit(userId: number): { allowed: boolean; retryAfter
   }
   entry.count += 1;
   return { allowed: true };
+}
+
+async function generateWithTimeout(
+  ai: GoogleGenAI,
+  contents: string,
+  systemInstruction: string
+): Promise<string> {
+  const controller = new AbortController();
+  const timeoutId = setTimeout(() => controller.abort(), AI_REQUEST_TIMEOUT_MS);
+  try {
+    const response = await ai.models.generateContent({
+      model: getGeminiModel(),
+      contents,
+      config: {
+        systemInstruction,
+        abortSignal: controller.signal,
+      },
+    });
+    const text = response.text?.trim();
+    if (!text) {
+      throw new Error('Gemini returned an empty response. Please try again.');
+    }
+    return text;
+  } catch (err) {
+    if (controller.signal.aborted) {
+      throw Object.assign(new Error('Gemini request timed out.'), { statusCode: 504 });
+    }
+    throw err;
+  } finally {
+    clearTimeout(timeoutId);
+  }
 }
 
 export interface ChatHistoryItem {
@@ -136,19 +178,7 @@ ${contextSummary}`;
     ? `Conversation history:\n${recentHistory}\n\nCurrent User Question: ${params.question}`
     : params.question;
 
-  const response = await ai.models.generateContent({
-    model: 'gemini-4-hydrogen',
-    contents: prompt,
-    config: {
-      systemInstruction,
-    },
-  });
-
-  const text = response.text?.trim();
-  if (!text) {
-    throw new Error('Gemini returned an empty response. Please try again.');
-  }
-  return text;
+  return generateWithTimeout(ai, prompt, systemInstruction);
 }
 
 export async function generatePersonalizedRecommendations(params: {
@@ -191,17 +221,5 @@ STRICT RULES:
     2
   )}`;
 
-  const response = await ai.models.generateContent({
-    model: 'gemini-4-hydrogen',
-    contents: prompt,
-    config: {
-      systemInstruction,
-    },
-  });
-
-  const text = response.text?.trim();
-  if (!text) {
-    throw new Error('Gemini returned an empty response. Please try again.');
-  }
-  return text;
+  return generateWithTimeout(ai, prompt, systemInstruction);
 }

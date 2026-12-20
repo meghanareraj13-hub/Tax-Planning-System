@@ -11,7 +11,7 @@ import {
 import { ArrowRight, Check, Download } from 'lucide-react';
 import { useApp } from '../context/AppContext.tsx';
 import { WorkspaceTab } from '../layouts/DashboardLayout.tsx';
-import { api } from '../services/api.ts';
+import { api, getErrorMessage } from '../services/api.ts';
 import { formatInr } from '../utils/format.ts';
 
 interface RegimeComparisonPageProps {
@@ -21,6 +21,7 @@ interface RegimeComparisonPageProps {
 export default function RegimeComparisonPage({ onNavigate }: RegimeComparisonPageProps) {
   const { calculations } = useApp();
   const [downloading, setDownloading] = useState(false);
+  const [downloadError, setDownloadError] = useState('');
   const latest = calculations[0] || null;
 
   if (!latest) {
@@ -74,33 +75,47 @@ export default function RegimeComparisonPage({ onNavigate }: RegimeComparisonPag
     { stage: 'Final Liability', Old: oldR.finalTaxLiability, New: newR.finalTaxLiability },
   ];
 
+  async function handleDownloadPdf() {
+    if (!latest || downloading) return;
+    setDownloadError('');
+    setDownloading(true);
+    try {
+      await api.downloadCalculationPdf(latest.id, latest.title);
+    } catch (err) {
+      setDownloadError(getErrorMessage(err, 'Failed to download calculation PDF report.'));
+    } finally {
+      setDownloading(false);
+    }
+  }
+
   return (
     <div className="space-y-8">
-      <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-3">
-        <div>
-          <p className="text-xs text-slate-500">
-            {res.financialYear} ({res.assessmentYear}) · {latest.title}
-            {res.ruleVersion ? ` · Rule ${res.ruleVersion}` : ''}
-          </p>
-          <h1 className="font-display text-2xl font-bold text-slate-950 mt-0.5">
-            Side-by-Side Regime Comparison
-          </h1>
+      <div className="space-y-3">
+        <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-3">
+          <div>
+            <p className="text-xs text-slate-500">
+              {res.financialYear} ({res.assessmentYear}) · {latest.title}
+              {res.ruleVersion ? ` · Rule ${res.ruleVersion}` : ''}
+            </p>
+            <h1 className="font-display text-2xl font-bold text-slate-950 mt-0.5">
+              Side-by-Side Regime Comparison
+            </h1>
+          </div>
+          <button
+            type="button"
+            onClick={handleDownloadPdf}
+            disabled={downloading}
+            className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg border border-slate-300 bg-white text-xs font-medium text-slate-800 hover:bg-slate-50 cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed self-start"
+          >
+            <Download className="w-3.5 h-3.5" />
+            {downloading ? 'Preparing PDF...' : 'Download Calculation PDF'}
+          </button>
         </div>
-        <button
-          onClick={async () => {
-            setDownloading(true);
-            try {
-              await api.downloadCalculationPdf(latest.id, latest.title);
-            } finally {
-              setDownloading(false);
-            }
-          }}
-          disabled={downloading}
-          className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg border border-slate-300 bg-white text-xs font-medium text-slate-800 hover:bg-slate-50 cursor-pointer disabled:opacity-50 self-start"
-        >
-          <Download className="w-3.5 h-3.5" />
-          {downloading ? 'Preparing PDF...' : 'Download Calculation PDF'}
-        </button>
+        {downloadError && (
+          <div className="p-3 rounded-lg bg-red-50 border border-red-200 text-xs text-red-800">
+            {downloadError}
+          </div>
+        )}
       </div>
 
       {/* Recommendation Summary Card */}

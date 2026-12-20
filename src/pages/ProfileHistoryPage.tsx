@@ -1,7 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import { Check, Save, Trash2 } from 'lucide-react';
 import { useApp } from '../context/AppContext.tsx';
-import { api } from '../services/api.ts';
+import { api, getErrorMessage } from '../services/api.ts';
 import { AgeGroup, EmploymentType, FinancialYear } from '../tax_engine/types.ts';
 import { formatDateShort, formatInr } from '../utils/format.ts';
 
@@ -19,8 +19,10 @@ export default function ProfileHistoryPage() {
   const [panMasked, setPanMasked] = useState(profile?.panMasked || '');
 
   const [saving, setSaving] = useState(false);
+  const [deletingId, setDeletingId] = useState<number | null>(null);
   const [notice, setNotice] = useState('');
   const [error, setError] = useState('');
+  const [tableError, setTableError] = useState('');
 
   // Side-by-side historical comparison selector
   const [compareIds, setCompareIds] = useState<number[]>([]);
@@ -55,16 +57,25 @@ export default function ProfileHistoryPage() {
       await refreshWorkspace();
       setNotice('Profile settings updated successfully.');
     } catch (err) {
-      setError((err as Error).message);
+      setError(getErrorMessage(err, 'Failed to update profile settings.'));
     } finally {
       setSaving(false);
     }
   }
 
   async function handleDeleteCalculation(id: number) {
-    await api.deleteCalculation(id);
-    setCompareIds((prev) => prev.filter((item) => item !== id));
-    await refreshWorkspace();
+    if (deletingId !== null) return;
+    setTableError('');
+    setDeletingId(id);
+    try {
+      await api.deleteCalculation(id);
+      setCompareIds((prev) => prev.filter((item) => item !== id));
+      await refreshWorkspace();
+    } catch (err) {
+      setTableError(getErrorMessage(err, 'Failed to delete saved calculation.'));
+    } finally {
+      setDeletingId(null);
+    }
   }
 
   function toggleCompare(id: number) {
@@ -269,6 +280,12 @@ export default function ProfileHistoryPage() {
           <p className="text-xs text-slate-500">Select any two rows to compare side by side.</p>
         </div>
 
+        {tableError && (
+          <div className="mb-4 p-3 rounded-lg bg-red-50 border border-red-200 text-xs text-red-800">
+            {tableError}
+          </div>
+        )}
+
         {calculations.length === 0 ? (
           <p className="text-xs text-slate-500">No calculations saved yet.</p>
         ) : (
@@ -311,11 +328,17 @@ export default function ProfileHistoryPage() {
                     <td className="py-3 px-3 text-slate-500">{formatDateShort(c.createdAt)}</td>
                     <td className="py-3 pl-3 text-right">
                       <button
+                        type="button"
                         onClick={() => handleDeleteCalculation(c.id)}
-                        className="text-slate-400 hover:text-red-700 cursor-pointer"
+                        disabled={deletingId !== null}
+                        className="text-slate-400 hover:text-red-700 cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
                         aria-label="Delete calculation"
                       >
-                        <Trash2 className="w-3.5 h-3.5" />
+                        {deletingId === c.id ? (
+                          <span className="text-[11px] text-slate-500">Deleting...</span>
+                        ) : (
+                          <Trash2 className="w-3.5 h-3.5" />
+                        )}
                       </button>
                     </td>
                   </tr>

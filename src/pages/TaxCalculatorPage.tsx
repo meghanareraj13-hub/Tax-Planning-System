@@ -1,7 +1,7 @@
 import React, { useState } from 'react';
 import { AlertTriangle, CheckCircle2, Download, Info, Play } from 'lucide-react';
 import { useApp } from '../context/AppContext.tsx';
-import { api } from '../services/api.ts';
+import { api, getErrorMessage } from '../services/api.ts';
 import { AgeGroup, EmploymentType, FinancialYear, TaxCalculationOutput } from '../tax_engine/types.ts';
 import { formatInr } from '../utils/format.ts';
 
@@ -23,6 +23,7 @@ export default function TaxCalculatorPage() {
   const [calculating, setCalculating] = useState(false);
   const [downloadingPdf, setDownloadingPdf] = useState(false);
   const [error, setError] = useState('');
+  const [pdfError, setPdfError] = useState('');
   const [savedNotice, setSavedNotice] = useState('');
 
   function updateNum(key: keyof typeof activeDraft, val: string) {
@@ -78,6 +79,7 @@ export default function TaxCalculatorPage() {
   async function handleCalculate(e: React.FormEvent) {
     e.preventDefault();
     setError('');
+    setPdfError('');
     setSavedNotice('');
     setCalculating(true);
     try {
@@ -91,7 +93,7 @@ export default function TaxCalculatorPage() {
       await refreshWorkspace();
       setSavedNotice('Calculation computed deterministically and saved to history.');
     } catch (err) {
-      setError((err as Error).message);
+      setError(getErrorMessage(err, 'Failed to compute tax calculation.'));
     } finally {
       setCalculating(false);
     }
@@ -99,11 +101,12 @@ export default function TaxCalculatorPage() {
 
   async function handleDownloadPdf() {
     if (!savedCalcId || downloadingPdf) return;
+    setPdfError('');
     setDownloadingPdf(true);
     try {
       await api.downloadCalculationPdf(savedCalcId, title || `tax_calculation_${savedCalcId}`);
     } catch (err) {
-      setError((err as Error).message);
+      setPdfError(getErrorMessage(err, 'Failed to download calculation PDF report.'));
     } finally {
       setDownloadingPdf(false);
     }
@@ -327,23 +330,30 @@ export default function TaxCalculatorPage() {
       {/* Detailed Deterministic Breakdown */}
       {result && (
         <div className="space-y-6">
-          <div className="flex flex-wrap items-center justify-between gap-3 bg-white border border-slate-200 rounded-xl px-5 py-3 text-xs">
-            <div className="text-slate-600">
-              Tax Year: <span className="font-semibold text-slate-900">{result.financialYear}</span> ({result.assessmentYear})
-              {result.ruleVersion && (
-                <span className="ml-3 font-mono text-slate-500">Rule: {result.ruleVersion}</span>
+          <div className="space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-3 bg-white border border-slate-200 rounded-xl px-5 py-3 text-xs">
+              <div className="text-slate-600">
+                Tax Year: <span className="font-semibold text-slate-900">{result.financialYear}</span> ({result.assessmentYear})
+                {result.ruleVersion && (
+                  <span className="ml-3 font-mono text-slate-500">Rule: {result.ruleVersion}</span>
+                )}
+              </div>
+              {savedCalcId && (
+                <button
+                  type="button"
+                  onClick={handleDownloadPdf}
+                  disabled={downloadingPdf}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-300 bg-white text-xs font-medium text-slate-800 hover:bg-slate-50 cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
+                >
+                  <Download className="w-3.5 h-3.5" />
+                  {downloadingPdf ? 'Preparing PDF...' : 'Download Calculation PDF'}
+                </button>
               )}
             </div>
-            {savedCalcId && (
-              <button
-                type="button"
-                onClick={handleDownloadPdf}
-                disabled={downloadingPdf}
-                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-300 bg-white text-xs font-medium text-slate-800 hover:bg-slate-50 cursor-pointer disabled:opacity-50"
-              >
-                <Download className="w-3.5 h-3.5" />
-                {downloadingPdf ? 'Preparing PDF...' : 'Download Calculation PDF'}
-              </button>
+            {pdfError && (
+              <div className="p-3 rounded-lg bg-red-50 border border-red-200 text-xs text-red-800">
+                {pdfError}
+              </div>
             )}
           </div>
           <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">

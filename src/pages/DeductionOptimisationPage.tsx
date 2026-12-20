@@ -10,7 +10,7 @@ import {
 } from 'recharts';
 import { Info, Save, Trash2 } from 'lucide-react';
 import { useApp } from '../context/AppContext.tsx';
-import { api, DeductionCatalogResponse } from '../services/api.ts';
+import { api, DeductionCatalogResponse, getErrorMessage } from '../services/api.ts';
 import { calculateTaxes } from '../tax_engine/calculator.ts';
 import { formatDateShort, formatInr } from '../utils/format.ts';
 
@@ -19,8 +19,10 @@ export default function DeductionOptimisationPage() {
 
   const [label, setLabel] = useState(`${activeDraft.financialYear} Deduction Plan`);
   const [saving, setSaving] = useState(false);
+  const [deletingId, setDeletingId] = useState<number | null>(null);
   const [notice, setNotice] = useState('');
   const [error, setError] = useState('');
+  const [tableError, setTableError] = useState('');
   const [catalog, setCatalog] = useState<DeductionCatalogResponse | null>(null);
 
   useEffect(() => {
@@ -107,15 +109,24 @@ export default function DeductionOptimisationPage() {
       await refreshWorkspace();
       setNotice('Deduction profile saved and synced to active calculator draft.');
     } catch (err) {
-      setError((err as Error).message);
+      setError(getErrorMessage(err, 'Failed to save deduction profile.'));
     } finally {
       setSaving(false);
     }
   }
 
   async function handleDeleteDeduction(id: number) {
-    await api.deleteDeduction(id);
-    await refreshWorkspace();
+    if (deletingId !== null) return;
+    setTableError('');
+    setDeletingId(id);
+    try {
+      await api.deleteDeduction(id);
+      await refreshWorkspace();
+    } catch (err) {
+      setTableError(getErrorMessage(err, 'Failed to delete deduction profile.'));
+    } finally {
+      setDeletingId(null);
+    }
   }
 
   const oldDelta = baseline.oldRegime.finalTaxLiability - simulated.oldRegime.finalTaxLiability;
@@ -345,6 +356,11 @@ export default function DeductionOptimisationPage() {
         <h2 className="font-display text-base font-semibold text-slate-900 mb-3">
           Saved Deduction Profiles
         </h2>
+        {tableError && (
+          <div className="mb-3 p-3 rounded-lg bg-red-50 border border-red-200 text-xs text-red-800">
+            {tableError}
+          </div>
+        )}
         {deductionRecords.length === 0 ? (
           <p className="text-xs text-slate-500">No deduction profiles saved yet.</p>
         ) : (
@@ -376,11 +392,17 @@ export default function DeductionOptimisationPage() {
                     <td className="py-2.5 px-3 text-slate-500">{formatDateShort(r.created_at)}</td>
                     <td className="py-2.5 pl-3 text-right">
                       <button
+                        type="button"
                         onClick={() => handleDeleteDeduction(r.id)}
-                        className="text-slate-400 hover:text-red-700 cursor-pointer"
+                        disabled={deletingId !== null}
+                        className="text-slate-400 hover:text-red-700 cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
                         aria-label="Delete deduction profile"
                       >
-                        <Trash2 className="w-3.5 h-3.5" />
+                        {deletingId === r.id ? (
+                          <span className="text-[11px] text-slate-500">Deleting...</span>
+                        ) : (
+                          <Trash2 className="w-3.5 h-3.5" />
+                        )}
                       </button>
                     </td>
                   </tr>

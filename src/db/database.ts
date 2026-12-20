@@ -1,14 +1,32 @@
 import { DatabaseSync } from 'node:sqlite';
 import crypto from 'node:crypto';
+import fs from 'node:fs';
 import path from 'node:path';
 
-const DB_PATH = path.resolve(process.cwd(), 'tax_assistant.db');
+const rawDbPath = process.env.DB_PATH?.trim();
+export const DB_PATH =
+  rawDbPath === ':memory:'
+    ? ':memory:'
+    : rawDbPath
+    ? path.resolve(rawDbPath)
+    : path.resolve(process.cwd(), 'tax_assistant.db');
+
+if (DB_PATH !== ':memory:') {
+  fs.mkdirSync(path.dirname(DB_PATH), { recursive: true });
+}
 
 export const db = new DatabaseSync(DB_PATH);
+
+export function pruneExpiredSessions(): number {
+  const info = db.prepare(`DELETE FROM sessions WHERE datetime(expires_at) < datetime('now')`).run();
+  return Number(info.changes ?? 0);
+}
 
 export function initDatabase() {
   db.exec(`
     PRAGMA foreign_keys = ON;
+    PRAGMA journal_mode = WAL;
+    PRAGMA busy_timeout = 5000;
 
     CREATE TABLE IF NOT EXISTS users (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -149,6 +167,7 @@ export function initDatabase() {
       // Column already exists on existing DB
     }
   }
+  pruneExpiredSessions();
 }
 
 export function hashPassword(password: string): string {

@@ -1,7 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { Bot, Send, Sparkles, Trash2, User } from 'lucide-react';
 import { useApp } from '../context/AppContext.tsx';
-import { AIMessageItem, AIRecommendationsResponse, api } from '../services/api.ts';
+import { AIMessageItem, AIRecommendationsResponse, api, getErrorMessage } from '../services/api.ts';
 import { formatInr } from '../utils/format.ts';
 
 const STARTER_QUESTIONS = [
@@ -17,9 +17,11 @@ export default function AIAssistantPage() {
   const [input, setInput] = useState('');
   const [loadingHistory, setLoadingHistory] = useState(true);
   const [sending, setSending] = useState(false);
+  const [clearing, setClearing] = useState(false);
   const [loadingPlan, setLoadingPlan] = useState(false);
   const [planData, setPlanData] = useState<AIRecommendationsResponse | null>(null);
-  const [error, setError] = useState('');
+  const [actionError, setActionError] = useState('');
+  const [chatError, setChatError] = useState('');
   const bottomRef = useRef<HTMLDivElement | null>(null);
 
   const latestCalc = calculations[0] || null;
@@ -32,7 +34,7 @@ export default function AIAssistantPage() {
         if (active) setMessages(res.messages);
       })
       .catch((err) => {
-        if (active) setError((err as Error).message);
+        if (active) setChatError(getErrorMessage(err, 'Failed to load conversation history.'));
       })
       .finally(() => {
         if (active) setLoadingHistory(false);
@@ -48,8 +50,8 @@ export default function AIAssistantPage() {
 
   async function sendMessage(text: string) {
     const trimmed = text.trim();
-    if (!trimmed || sending) return;
-    setError('');
+    if (!trimmed || sending || clearing) return;
+    setChatError('');
     setSending(true);
     setInput('');
 
@@ -73,7 +75,7 @@ export default function AIAssistantPage() {
         },
       ]);
     } catch (err) {
-      setError((err as Error).message);
+      setChatError(getErrorMessage(err, 'Failed to get AI response.'));
       setMessages((prev) => prev.filter((m) => m.id !== optimisticUser.id));
       setInput(trimmed);
     } finally {
@@ -82,19 +84,28 @@ export default function AIAssistantPage() {
   }
 
   async function handleClear() {
-    await api.clearAiHistory();
-    setMessages([]);
+    if (clearing || sending) return;
+    setActionError('');
+    setClearing(true);
+    try {
+      await api.clearAiHistory();
+      setMessages([]);
+    } catch (err) {
+      setActionError(getErrorMessage(err, 'Failed to clear chat history.'));
+    } finally {
+      setClearing(false);
+    }
   }
 
   async function handleGeneratePlan() {
     if (loadingPlan) return;
-    setError('');
+    setActionError('');
     setLoadingPlan(true);
     try {
       const res = await api.getAiRecommendations(latestCalc?.id);
       setPlanData(res);
     } catch (err) {
-      setError((err as Error).message);
+      setActionError(getErrorMessage(err, 'Failed to generate personalized tax plan.'));
     } finally {
       setLoadingPlan(false);
     }
@@ -127,15 +138,23 @@ export default function AIAssistantPage() {
           )}
           {messages.length > 0 && (
             <button
+              type="button"
               onClick={handleClear}
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-300 bg-white text-xs font-medium text-slate-700 hover:bg-slate-50 cursor-pointer"
+              disabled={clearing || sending}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-300 bg-white text-xs font-medium text-slate-700 hover:bg-slate-50 cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
             >
               <Trash2 className="w-3.5 h-3.5" />
-              Clear Chat
+              {clearing ? 'Clearing...' : 'Clear Chat'}
             </button>
           )}
         </div>
       </div>
+
+      {actionError && (
+        <div className="p-3 rounded-lg bg-red-50 border border-red-200 text-xs text-red-800">
+          {actionError}
+        </div>
+      )}
 
       {planData && (
         <div className="bg-white border border-slate-200 rounded-xl p-5 space-y-3 text-xs">
@@ -247,9 +266,9 @@ export default function AIAssistantPage() {
           <div ref={bottomRef} />
         </div>
 
-        {error && (
+        {chatError && (
           <div className="mx-6 mb-3 p-3 rounded-lg bg-red-50 border border-red-200 text-xs text-red-800">
-            {error}
+            {chatError}
           </div>
         )}
 

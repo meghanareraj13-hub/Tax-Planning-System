@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import http from 'node:http';
 import test from 'node:test';
+import { db, hashToken, pruneExpiredSessions } from '../src/db/database.ts';
 import { createApp } from '../server.ts';
 
 let server: http.Server;
@@ -318,4 +319,484 @@ test('Auth, Income CRUD, Calculation persistence, Milestone 2 endpoints, Access 
     headers: { Authorization: `Bearer ${dataA.token}` },
   });
   assert.equal(afterLogout.status, 401);
+});
+
+test('Stage 2A: Malformed/oversized JSON, unknown /api 404, invalid IDs, and expired sessions', async () => {
+  // 1. Malformed JSON returns structured 400 JSON (not HTML)
+  for (const endpoint of ['/api/tax/preview', '/api/auth/login']) {
+    const res = await fetch(`${baseUrl}${endpoint}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: '{"broken": ',
+    });
+    assert.equal(res.status, 400);
+    assert.ok((res.headers.get('content-type') || '').includes('application/json'));
+    const body = (await res.json()) as { success: boolean; error: string };
+    assert.equal(body.success, false);
+    assert.equal(body.error, 'Invalid JSON request body.');
+  }
+
+  // 2. Oversized JSON payload (>1MB) returns structured 413 JSON
+  const oversizedRes = await fetch(`${baseUrl}/api/tax/preview`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ title: 'x'.repeat(1_200_000) }),
+  });
+  assert.equal(oversizedRes.status, 413);
+  assert.ok((oversizedRes.headers.get('content-type') || '').includes('application/json'));
+  const oversizedBody = (await oversizedRes.json()) as { success: boolean; error: string };
+  assert.equal(oversizedBody.success, false);
+  assert.equal(oversizedBody.error, 'Request payload is too large.');
+
+  // 3. Unknown /api routes return consistent 404 JSON
+  for (const [method, endpoint] of [
+    ['GET', '/api/nonexistent'],
+    ['POST', '/api/does/not/exist'],
+    ['GET', '/api'],
+  ] as const) {
+    const res = await fetch(`${baseUrl}${endpoint}`, { method });
+    assert.equal(res.status, 404);
+    assert.ok((res.headers.get('content-type') || '').includes('application/json'));
+    const body = (await res.json()) as { success: boolean; error: string };
+    assert.equal(body.success, false);
+    assert.equal(body.error, 'API endpoint not found.');
+  }
+
+  // Register a dedicated user for ID validation and expired-session checks
+  const email = `stage2a_ids_${Date.now()}@example.in`;
+  const regRes = await fetch(`${baseUrl}/api/auth/register`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      fullName: 'Stage2A Tester',
+      email,
+      password: 'Password@123',
+    }),
+  });
+  assert.equal(regRes.status, 201);
+  const { token, user } = (await regRes.json()) as { token: string; user: { id: number } };
+  const authHeaders = {
+    'Content-Type': 'application/json',
+    Authorization: `Bearer ${token}`,
+  };
+
+  // 4. Invalid / non-numeric route, query, and body IDs return 400 JSON
+  const invalidIdChecks: Array<{
+    method: 'GET' | 'POST' | 'PUT' | 'DELETE';
+    path: string;
+    body?: Record<string, unknown>;
+  }> = [
+    { method: 'PUT', path: '/api/income/abc', body: { financialYear: 'FY 2025-26', grossSalary: 1000 } },
+    { method: 'DELETE', path: '/api/income/0' },
+    { method: 'DELETE', path: '/api/deductions/-1' },
+    { method: 'GET', path: '/api/tax/compare?calculationId=abc' },
+    { method: 'GET', path: '/api/tax/compare?calculationId=' },
+    { method: 'GET', path: '/api/tax/summary/abc' },
+    { method: 'DELETE', path: '/api/tax/history/1.5' },
+    { method: 'GET', path: '/api/tax/report/abc' },
+    { method: 'POST', path: '/api/reports/generate', body: { calculationId: 'abc' } },
+    { method: 'POST', path: '/api/reports/generate', body: {} },
+    { method: 'GET', path: '/api/reports/abc/pdf' },
+    { method: 'DELETE', path: '/api/reports/0' },
+    { method: 'POST', path: '/api/ai/ask', body: { question: 'Which regime?', calculationId: 'abc' } },
+    { method: 'POST', path: '/api/ai/recommendations', body: { calculationId: -5 } },
+  ];
+
+  for (const check of invalidIdChecks) {
+    const res = await fetch(`${baseUrl}${check.path}`, {
+      method: check.method,
+      headers: check.body ? authHeaders : { Authorization: `Bearer ${token}` },
+      body: check.body ? JSON.stringify(check.body) : undefined,
+    });
+    assert.equal(res.status, 400, `Expected 400 for ${check.method} ${check.path}`);
+    assert.ok((res.headers.get('content-type') || '').includes('application/json'));
+    const body = (await res.json()) as { success: boolean; error: string };
+    assert.equal(body.success, false);
+    assert.ok(body.error.length > 0);
+  }
+
+  // 5. Expired session token returns 401 and removes expired session from DB
+  db.prepare(`UPDATE sessions SET expires_at = '2000-01-01T00:00:00.000Z' WHERE user_id = ?`).run(
+    user.id
+  );
+  const expiredRes = await fetch(`${baseUrl}/api/profile`, {
+    headers: { Authorization: `Bearer ${token}` },
+  });
+  assert.equal(expiredRes.status, 401);
+  const expiredBody = (await expiredRes.json()) as { error: string };
+  assert.match(expiredBody.error, /expired/i);
+  const remainingSession = db
+    .prepare('SELECT id FROM sessions WHERE token_hash = ?')
+    .get(hashToken(token));
+  assert.equal(remainingSession, undefined);
+});
+
+test('Stage 2A: Global error handler forwards async/sync failures as safe 500 JSON', async () => {
+  const email = `stage2a_err_${Date.now()}@example.in`;
+  const regRes = await fetch(`${baseUrl}/api/auth/register`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      fullName: 'Global Error Tester',
+      email,
+      password: 'Password@123',
+    }),
+  });
+  assert.equal(regRes.status, 201);
+  const { token, user } = (await regRes.json()) as { token: string; user: { id: number } };
+
+  // Insert corrupted JSON into a test-only calculation row to trigger sync & async handler errors
+  const insertCorrupt = db
+    .prepare(
+      `INSERT INTO tax_calculations (
+        user_id, financial_year, rule_version, title, input_json, result_json,
+        gross_income, total_deductions, old_taxable_income, new_taxable_income,
+        old_tax, new_tax, recommended_regime, potential_savings
+      ) VALUES (?, 'FY 2025-26', '2025.1-FA-2025', 'Corrupt Test Row', '{bad', '{bad', 0, 0, 0, 0, 0, 0, 'new', 0)`
+    )
+    .run(user.id);
+  const corruptId = Number(insertCorrupt.lastInsertRowid);
+
+  const asyncAndSyncChecks: Array<{
+    method: 'GET' | 'POST';
+    path: string;
+    body?: Record<string, unknown>;
+  }> = [
+    { method: 'POST', path: '/api/reports/generate', body: { calculationId: corruptId } },
+    { method: 'POST', path: '/api/ai/recommendations', body: { calculationId: corruptId } },
+    { method: 'GET', path: `/api/tax/report/${corruptId}` },
+    { method: 'GET', path: `/api/tax/compare?calculationId=${corruptId}` },
+  ];
+
+  const capturedLogs: string[] = [];
+  const origConsoleError = console.error;
+  console.error = (...args: unknown[]) => {
+    capturedLogs.push(args.map((a) => (typeof a === 'string' ? a : JSON.stringify(a))).join(' '));
+  };
+  try {
+    for (const check of asyncAndSyncChecks) {
+      const res = await fetch(`${baseUrl}${check.path}`, {
+        method: check.method,
+        headers: check.body
+          ? { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` }
+          : { Authorization: `Bearer ${token}` },
+        body: check.body ? JSON.stringify(check.body) : undefined,
+      });
+      assert.equal(res.status, 500, `Expected 500 for ${check.method} ${check.path}`);
+      assert.ok((res.headers.get('content-type') || '').includes('application/json'));
+      const rawText = await res.text();
+      assert.ok(!rawText.includes('SyntaxError'), 'Must not leak error class/stack trace');
+      const body = JSON.parse(rawText) as { success: boolean; error: string };
+      assert.equal(body.success, false);
+      assert.equal(body.error, 'Internal server error.');
+    }
+  } finally {
+    console.error = origConsoleError;
+  }
+  assert.equal(capturedLogs.length, asyncAndSyncChecks.length);
+  for (const logLine of capturedLogs) {
+    assert.ok(logLine.includes('Unhandled server error'));
+    assert.ok(logLine.includes('SyntaxError'));
+    assert.ok(!logLine.includes('{bad'));
+    assert.ok(!logLine.includes('position'));
+  }
+});
+
+test('Stage 2A: AI error sanitization, 503 missing key, and 429 rate-limit responses', async () => {
+  const email = `stage2a_ai_${Date.now()}@example.in`;
+  const regRes = await fetch(`${baseUrl}/api/auth/register`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      fullName: 'AI Error Tester',
+      email,
+      password: 'Password@123',
+    }),
+  });
+  assert.equal(regRes.status, 201);
+  const { token } = (await regRes.json()) as { token: string };
+
+  const calcRes = await fetch(`${baseUrl}/api/tax/calculate`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+    body: JSON.stringify({
+      title: 'AI Error Calc',
+      financialYear: 'FY 2025-26',
+      grossSalary: 1400000,
+    }),
+  });
+  assert.equal(calcRes.status, 200);
+  const { calculationId } = (await calcRes.json()) as { calculationId: number };
+
+  // 1. Isolated server with mocked upstream AI errors verifying sanitization & 429/503 pass-through
+  const mockedApp = createApp({
+    aiService: {
+      generateTaxAdvice: async ({ question }) => {
+        if (question.includes('trigger-429')) {
+          throw Object.assign(new Error('Upstream quota exceeded raw detail'), { status: 429 });
+        }
+        if (question.includes('trigger-503')) {
+          throw Object.assign(
+            new Error('{"error":{"code":503,"message":"RAW_UPSTREAM_OVERLOAD_JSON"}}'),
+            { status: 503 }
+          );
+        }
+        throw new Error('INTERNAL_UPSTREAM_HOST=https://internal.example/key=sensitive');
+      },
+      generatePersonalizedRecommendations: async () => {
+        throw new Error('INTERNAL_UPSTREAM_HOST=https://internal.example/key=sensitive');
+      },
+    },
+  });
+  const mockServer = mockedApp.listen(0, '127.0.0.1');
+  await new Promise<void>((resolve) => mockServer.once('listening', resolve));
+  const mockAddr = mockServer.address() as { port: number };
+  const mockUrl = `http://127.0.0.1:${mockAddr.port}`;
+
+  const capturedAiLogs: string[] = [];
+  const origAiConsoleError = console.error;
+  console.error = (...args: unknown[]) => {
+    capturedAiLogs.push(args.map((a) => (typeof a === 'string' ? a : JSON.stringify(a))).join(' '));
+  };
+
+  try {
+    const upstream500 = await fetch(`${mockUrl}/api/ai/ask`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+      body: JSON.stringify({ question: 'How much tax?', calculationId }),
+    });
+    assert.equal(upstream500.status, 500);
+    const upstream500Text = await upstream500.text();
+    assert.ok(!upstream500Text.includes('INTERNAL_UPSTREAM_HOST'));
+    assert.ok(!upstream500Text.includes('sensitive'));
+    const upstream500Body = JSON.parse(upstream500Text) as { success: boolean; error: string };
+    assert.equal(upstream500Body.success, false);
+    assert.equal(
+      upstream500Body.error,
+      'Unable to reach Gemini AI advisory service. Please try again later.'
+    );
+
+    const recFallback = await fetch(`${mockUrl}/api/ai/recommendations`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+      body: JSON.stringify({ calculationId }),
+    });
+    assert.equal(recFallback.status, 200);
+    const recText = await recFallback.text();
+    assert.ok(!recText.includes('INTERNAL_UPSTREAM_HOST'));
+    assert.ok(!recText.includes('sensitive'));
+    const recBody = JSON.parse(recText) as {
+      success: boolean;
+      ai_available: boolean;
+      ai_error: string;
+    };
+    assert.equal(recBody.success, true);
+    assert.equal(recBody.ai_available, false);
+    assert.match(recBody.ai_error, /currently unavailable/i);
+
+    const upstream429 = await fetch(`${mockUrl}/api/ai/ask`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+      body: JSON.stringify({ question: 'trigger-429 please', calculationId }),
+    });
+    assert.equal(upstream429.status, 429);
+    const body429 = (await upstream429.json()) as { success: boolean; error: string };
+    assert.equal(body429.success, false);
+    assert.match(body429.error, /rate-limited/i);
+
+    const upstream503 = await fetch(`${mockUrl}/api/ai/ask`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+      body: JSON.stringify({ question: 'trigger-503 please', calculationId }),
+    });
+    assert.equal(upstream503.status, 503);
+    const upstream503Text = await upstream503.text();
+    assert.ok(!upstream503Text.includes('RAW_UPSTREAM_OVERLOAD_JSON'));
+    const body503 = JSON.parse(upstream503Text) as { success: boolean; error: string };
+    assert.equal(body503.success, false);
+    assert.match(body503.error, /temporarily unavailable/i);
+  } finally {
+    console.error = origAiConsoleError;
+    await new Promise<void>((resolve) => mockServer.close(() => resolve()));
+  }
+
+  assert.equal(capturedAiLogs.length, 4);
+  for (const logLine of capturedAiLogs) {
+    assert.ok(!logLine.includes('INTERNAL_UPSTREAM_HOST'));
+    assert.ok(!logLine.includes('sensitive'));
+    assert.ok(!logLine.includes('Upstream quota exceeded raw detail'));
+    assert.ok(!logLine.includes('RAW_UPSTREAM_OVERLOAD_JSON'));
+    assert.ok(logLine.includes('errorName'));
+  }
+
+  // 2. Real app missing GEMINI_API_KEY -> 503 on /api/ai/ask, deterministic fallback on /api/ai/recommendations,
+  //    and 429 after 15 requests per minute
+  const prevKey = process.env.GEMINI_API_KEY;
+  process.env.GEMINI_API_KEY = '';
+  try {
+    const missingKeyRes = await fetch(`${baseUrl}/api/ai/ask`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+      body: JSON.stringify({ question: 'Explain 87A', calculationId }),
+    });
+    assert.equal(missingKeyRes.status, 503);
+    const missingKeyBody = (await missingKeyRes.json()) as { success: boolean; error: string };
+    assert.equal(missingKeyBody.success, false);
+    assert.match(missingKeyBody.error, /Gemini API key is not configured/i);
+
+    // Requests #1-4 above used 4 slots, #5 here uses slot 5; fill slots 6..15 and assert #16 returns 429
+    for (let i = 6; i <= 15; i += 1) {
+      const okRes = await fetch(`${baseUrl}/api/ai/recommendations`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+        body: JSON.stringify({ calculationId }),
+      });
+      assert.equal(okRes.status, 200, `Expected 200 on request #${i}`);
+    }
+
+    const rateLimitedRes = await fetch(`${baseUrl}/api/ai/ask`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+      body: JSON.stringify({ question: 'Request 16 should hit rate limit', calculationId }),
+    });
+    assert.equal(rateLimitedRes.status, 429);
+    const rateLimitedBody = (await rateLimitedRes.json()) as { success: boolean; error: string };
+    assert.equal(rateLimitedBody.success, false);
+    assert.match(rateLimitedBody.error, /Rate limit reached/i);
+  } finally {
+    if (prevKey === undefined) {
+      delete process.env.GEMINI_API_KEY;
+    } else {
+      process.env.GEMINI_API_KEY = prevKey;
+    }
+  }
+});
+
+test('Milestone 5.3: Security headers, auth rate limiting, 504 AI timeout handling, and session pruning', async () => {
+  // 1. Security headers (without X-Frame-Options so preview iframes remain supported)
+  const healthRes = await fetch(`${baseUrl}/api/health`);
+  assert.equal(healthRes.status, 200);
+  assert.equal(healthRes.headers.get('x-powered-by'), null);
+  assert.equal(healthRes.headers.get('x-frame-options'), null);
+  assert.equal(healthRes.headers.get('x-content-type-options'), 'nosniff');
+  assert.equal(healthRes.headers.get('referrer-policy'), 'strict-origin-when-cross-origin');
+  assert.equal(healthRes.headers.get('permissions-policy'), 'camera=(), microphone=(), geolocation=()');
+
+  // 2. Auth rate limiting on login & register + trust proxy IP separation + 504 AI timeout mapping
+  const limitedApp = createApp({
+    authRateLimit: { windowMs: 60_000, maxAttempts: 2 },
+    aiService: {
+      generateTaxAdvice: async () => {
+        throw Object.assign(new Error('Gemini request timed out.'), { statusCode: 504 });
+      },
+    },
+  });
+  const limitedServer = limitedApp.listen(0, '127.0.0.1');
+  await new Promise<void>((resolve) => limitedServer.once('listening', resolve));
+  const limitedAddr = limitedServer.address() as { port: number };
+  const limitedUrl = `http://127.0.0.1:${limitedAddr.port}`;
+
+  try {
+    // Login attempts from Client IP 1: 1st & 2nd pass limiter -> 401, 3rd -> 429
+    for (let i = 1; i <= 2; i += 1) {
+      const res = await fetch(`${limitedUrl}/api/auth/login`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Forwarded-For': '203.0.113.10',
+        },
+        body: JSON.stringify({ email: 'nobody@example.in', password: 'WrongPassword' }),
+      });
+      assert.equal(res.status, 401);
+    }
+
+    const blockedLogin = await fetch(`${limitedUrl}/api/auth/login`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Forwarded-For': '203.0.113.10',
+      },
+      body: JSON.stringify({ email: 'nobody@example.in', password: 'WrongPassword' }),
+    });
+    assert.equal(blockedLogin.status, 429);
+    assert.ok(Number(blockedLogin.headers.get('retry-after')) >= 1);
+    const blockedLoginBody = (await blockedLogin.json()) as { success: boolean; error: string };
+    assert.equal(blockedLoginBody.success, false);
+    assert.match(blockedLoginBody.error, /Too many authentication attempts/i);
+
+    // Different forwarded IP is tracked independently
+    const otherIpLogin = await fetch(`${limitedUrl}/api/auth/login`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Forwarded-For': '203.0.113.11',
+      },
+      body: JSON.stringify({ email: 'nobody@example.in', password: 'WrongPassword' }),
+    });
+    assert.equal(otherIpLogin.status, 401);
+
+    // Register rate limiter
+    const validEmail = `m53_reg_${Date.now()}@example.in`;
+    const regOk = await fetch(`${limitedUrl}/api/auth/register`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Forwarded-For': '203.0.113.20',
+      },
+      body: JSON.stringify({ fullName: 'M53 User', email: validEmail, password: 'Password@123' }),
+    });
+    assert.equal(regOk.status, 201);
+    const { token, user } = (await regOk.json()) as { token: string; user: { id: number } };
+
+    const regDup = await fetch(`${limitedUrl}/api/auth/register`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Forwarded-For': '203.0.113.20',
+      },
+      body: JSON.stringify({ fullName: 'M53 User', email: validEmail, password: 'Password@123' }),
+    });
+    assert.equal(regDup.status, 409);
+
+    const regBlocked = await fetch(`${limitedUrl}/api/auth/register`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Forwarded-For': '203.0.113.20',
+      },
+      body: JSON.stringify({ fullName: 'M53 User', email: validEmail, password: 'Password@123' }),
+    });
+    assert.equal(regBlocked.status, 429);
+
+    // 504 AI timeout response
+    const origConsoleError = console.error;
+    console.error = () => {};
+    try {
+      const timeoutRes = await fetch(`${limitedUrl}/api/ai/ask`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+        body: JSON.stringify({ question: 'Summarize regime options' }),
+      });
+      assert.equal(timeoutRes.status, 504);
+      const timeoutBody = (await timeoutRes.json()) as { success: boolean; error: string };
+      assert.equal(timeoutBody.success, false);
+      assert.match(timeoutBody.error, /timed out/i);
+    } finally {
+      console.error = origConsoleError;
+    }
+
+    // 3. pruneExpiredSessions cleans expired tokens without removing active sessions
+    const expiredHash = hashToken(`expired-${Date.now()}`);
+    db.prepare('INSERT INTO sessions (user_id, token_hash, expires_at) VALUES (?, ?, ?)').run(
+      user.id,
+      expiredHash,
+      '2000-01-01T00:00:00.000Z'
+    );
+    const prunedCount = pruneExpiredSessions();
+    assert.ok(prunedCount >= 1);
+    assert.equal(db.prepare('SELECT id FROM sessions WHERE token_hash = ?').get(expiredHash), undefined);
+    assert.ok(db.prepare('SELECT id FROM sessions WHERE token_hash = ?').get(hashToken(token)));
+  } finally {
+    await new Promise<void>((resolve) => limitedServer.close(() => resolve()));
+  }
 });

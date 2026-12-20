@@ -70,8 +70,14 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   const loginUser = useCallback(
     async (token: string, loggedInUser: AuthUser) => {
       setAuthToken(token);
-      setUser(loggedInUser);
-      await refreshWorkspace();
+      try {
+        await refreshWorkspace();
+        setUser(loggedInUser);
+      } catch (err) {
+        setAuthToken(null);
+        setUser(null);
+        throw err;
+      }
     },
     [refreshWorkspace]
   );

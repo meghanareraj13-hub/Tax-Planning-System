@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import json
 import re
-from flask import Blueprint, Response, g, jsonify, request
+from flask import Blueprint, Response, current_app, g, jsonify, request
 
 from app.models import (
     AIConversation,
@@ -613,109 +613,159 @@ def clear_ai_history():
     return jsonify({"cleared": True})
 
 
-
 def _handle_ai_question():
-   
     data = _get_json_body()
     if data is None:
         return jsonify({"success": False, "error": "Invalid or missing JSON payload."}), 400
-
     question = sanitize_text(data.get("question") or data.get("message") or "", 2000)
     if not question:
         return jsonify({"success": False, "error": "Please enter a question."}), 400
-
     if not check_rate_limit(g.current_user.id):
-        return jsonify({
-            "success": False,
-            "error": "Rate limit exceeded. Please wait before asking again."
-        }), 429
+        return jsonify({"success": False, "error": "Rate limit exceeded. Please wait before asking again."}), 429
 
+    user_id = g.current_user.id
     calc_id_param = data.get("calculationId") or data.get("calculation_id")
-
-    if calc_id_param is not None:
-        try:
-            latest = TaxCalculation.query.filter_by(
-                id=int(calc_id_param),
-                user_id=g.current_user.id
-            ).first()
-        except (TypeError, ValueError):
-            return jsonify({"success": False, "error": "Invalid calculationId."}), 400
-
-        if not latest:
-            return jsonify({"success": False, "error": "Calculation not found."}), 404
-    else:
-        latest = TaxCalculation.query.filter_by(
-            user_id=g.current_user.id
-        ).order_by(TaxCalculation.id.desc()).first()
-
-    latest_calc = json.loads(latest.result_json) if latest else None
 
     p = g.current_user.profile
     profile_ctx = {
         "ageGroup": p.age_group if p else "below60",
         "employmentType": p.employment_type if p else "salaried",
         "isMetro": p.is_metro if p else True,
+        "isGovtEmployee": p.is_govt_employee if p else False,
         "defaultFy": p.default_fy if p else "FY 2025-26",
     }
 
-    history = [
-        {"role": r.role, "message": r.message}
-        for r in AIConversation.query.filter_by(user_id=g.current_user.id)
-        .order_by(AIConversation.id.desc())
-        .limit(10)
-        .all()
-    ][::-1]
+    fy_match = re.search(r"\b(?:FY\s*)?(2024-25|2025-26)\b", question, re.IGNORECASE)
+    requested_fy = f"FY {fy_match.group(1)}" if fy_match else profile_ctx["defaultFy"]
 
-    try:
-        print("AI DEBUG: Calling Gemini...")
-        reply = generate_tax_advice(
-            question, history, latest_calc, profile_ctx
+    latest = None
+    if calc_id_param is not None:
+        try:
+            latest = TaxCalculation.query.filter_by(id=int(calc_id_param), user_id=user_id).first()
+        except (TypeError, ValueError):
+            return jsonify({"success": False, "error": "Invalid calculationId."}), 400
+        if not latest:
+            return jsonify({"success": False, "error": "Calculation not found."}), 404
+    else:
+        latest = TaxCalculation.query.filter_by(user_id=user_id).order_by(TaxCalculation.id.desc()).first()
+
+    latest_calc = json.loads(latest.result_json) if latest else None
+
+    income_record = None
+    # Only attach the latest saved income/deduction records when no explicit
+    # calculationId was requested. TaxCalculation has no FK to IncomeRecord, so
+    # selecting a latest record independently can mix unrelated calculations.
+    if calc_id_param is None:
+        income_record = (
+            IncomeRecord.query.filter_by(user_id=user_id, financial_year=requested_fy)
+            .order_by(IncomeRecord.id.desc())
+            .first()
         )
-        print("AI DEBUG: Gemini response received.")
+        if not income_record and not fy_match:
+            income_record = IncomeRecord.query.filter_by(user_id=user_id).order_by(IncomeRecord.id.desc()).first()
 
+    saved_income_context = None
+    try:
+        if income_record:
+            financial_year = income_record.financial_year
+            deduction_record = (
+                DeductionRecord.query.filter_by(user_id=user_id, financial_year=financial_year)
+                .order_by(DeductionRecord.id.desc())
+                .first()
+            )
+            tax_input = {
+                "financialYear": financial_year,
+                "ageGroup": profile_ctx["ageGroup"],
+                "employmentType": profile_ctx["employmentType"],
+                "isMetro": profile_ctx["isMetro"],
+                "isGovtEmployee": profile_ctx["isGovtEmployee"],
+                "grossSalary": income_record.gross_salary or 0,
+                "basicPlusDa": income_record.basic_plus_da or 0,
+                "hraReceived": income_record.hra_received or 0,
+                "rentPaid": income_record.rent_paid or 0,
+                "ltaClaimed": income_record.lta_claimed or 0,
+                "professionalTax": income_record.professional_tax or 0,
+                "selfOccupiedLoanInterest": income_record.self_occupied_loan_interest or 0,
+                "rentalIncome": income_record.rental_income or 0,
+                "municipalTaxesPaid": income_record.municipal_taxes_paid or 0,
+                "letOutLoanInterest": income_record.let_out_loan_interest or 0,
+                "businessNetProfit": income_record.business_net_profit or 0,
+                "stcg111A": income_record.stcg_111a or 0,
+                "ltcg112A": income_record.ltcg_112a or 0,
+                "otherStcg": income_record.other_stcg or 0,
+                "savingsInterest": income_record.savings_interest or 0,
+                "fdOtherInterest": income_record.fd_other_interest or 0,
+                "dividendIncome": income_record.dividend_income or 0,
+                "unsupportedIncomeAmount": income_record.unsupported_income_amount or 0,
+                "unsupportedIncomeCategory": income_record.unsupported_income_category or "",
+                "sec80C": deduction_record.sec_80c if deduction_record else 0,
+                "sec80CCD1B": deduction_record.sec_80ccd_1b if deduction_record else 0,
+                "sec80CCD2": deduction_record.sec_80ccd_2 if deduction_record else 0,
+                "sec80DSelf": deduction_record.sec_80d_self if deduction_record else 0,
+                "sec80DParents": deduction_record.sec_80d_parents if deduction_record else 0,
+                "parentsSenior": deduction_record.parents_senior if deduction_record else False,
+                "sec80E": deduction_record.sec_80e if deduction_record else 0,
+                "sec80G": deduction_record.sec_80g if deduction_record else 0,
+                "sec80TT": deduction_record.sec_80tt if deduction_record else 0,
+                "otherDeductions": deduction_record.other_eligible_deductions if deduction_record else 0,
+            }
+            normalized_input = validate_tax_payload(tax_input, default_fy=financial_year)
+            saved_calculation = calculate_taxes(normalized_input)
+            saved_income_context = {
+                "financialYear": financial_year,
+                "incomeRecordId": income_record.id,
+                "incomeLabel": income_record.label,
+                "grossSalary": income_record.gross_salary or 0,
+                "incomeRecord": income_record.to_dict(),
+                "deductionRecordId": deduction_record.id if deduction_record else None,
+                "deductionRecord": deduction_record.to_dict() if deduction_record else None,
+                "deterministicCalculation": saved_calculation,
+            }
+            if calc_id_param is None:
+                latest_calc = saved_calculation
+
+        history = [
+            {"role": r.role, "message": r.message}
+            for r in AIConversation.query.filter_by(user_id=user_id)
+            .order_by(AIConversation.id.desc())
+            .limit(10)
+            .all()
+        ][::-1]
+
+        reply = generate_tax_advice(question, history, latest_calc, profile_ctx, saved_income_context)
+    except ValidationError as exc:
+        return jsonify({"success": False, "error": exc.message, "errors": exc.errors}), exc.status_code
     except GeminiServiceError as exc:
-        print("AI DEBUG ERROR:", str(exc))
-        return jsonify({
-            "success": False,
-            "error": str(exc)
-        }), exc.status_code
-
+        return jsonify({"success": False, "error": str(exc)}), exc.status_code
     except Exception:
-        import traceback
-        traceback.print_exc()
-        return jsonify({
-            "success": False,
-            "error": "Unexpected AI backend error. Check Flask terminal."
-        }), 500
+        current_app.logger.exception("Unexpected error during AI request.")
+        return jsonify({"success": False, "error": "Unexpected error while processing your AI request."}), 500
 
     ctx_id = latest.id if latest else None
-
-    db.session.add(
-        AIConversation(
-            user_id=g.current_user.id,
-            role="user",
-            message=question,
-            context_calculation_id=ctx_id
-        )
-    )
-
+    db.session.add(AIConversation(user_id=user_id, role="user", message=question, context_calculation_id=ctx_id))
     assistant_msg = AIConversation(
-        user_id=g.current_user.id,
-        role="assistant",
-        message=reply,
-        context_calculation_id=ctx_id
+        user_id=user_id, role="assistant", message=reply, context_calculation_id=ctx_id
     )
-
     db.session.add(assistant_msg)
     db.session.commit()
+    return jsonify(
+        {
+            "success": True,
+            "reply": reply,
+            "answer": reply,
+            "messageId": assistant_msg.id,
+            "usedCalculationId": ctx_id,
+            "usedIncomeRecordId": income_record.id if income_record else None,
+            "usedFinancialYear": income_record.financial_year if income_record else None,
+        }
+    )
 
-    return jsonify({
-        "success": True,
-        "reply": reply,
-        "answer": reply,
-        "messageId": assistant_msg.id,
-        "usedCalculationId": ctx_id
-    })
+
+@api_bp.post("/ai/chat")
+@require_auth
+def ai_chat():
+    return _handle_ai_question()
+
 
 @api_bp.post("/ai/ask")
 @require_auth

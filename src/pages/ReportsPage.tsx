@@ -1,7 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import { Download, FilePlus2, FileText, Trash2 } from 'lucide-react';
 import { useApp } from '../context/AppContext.tsx';
-import { api, GeneratedReportItem } from '../services/api.ts';
+import { api, GeneratedReportItem, getErrorMessage } from '../services/api.ts';
 import { formatDateShort, formatInr } from '../utils/format.ts';
 
 export default function ReportsPage() {
@@ -14,15 +14,18 @@ export default function ReportsPage() {
   const [loading, setLoading] = useState(true);
   const [generating, setGenerating] = useState(false);
   const [downloadingId, setDownloadingId] = useState<number | null>(null);
-  const [error, setError] = useState('');
+  const [deletingId, setDeletingId] = useState<number | null>(null);
+  const [generateError, setGenerateError] = useState('');
+  const [reportsError, setReportsError] = useState('');
 
   async function loadReports() {
     setLoading(true);
+    setReportsError('');
     try {
       const res = await api.listReports();
       setReports(res.reports);
     } catch (err) {
-      setError((err as Error).message);
+      setReportsError(getErrorMessage(err, 'Failed to load saved reports.'));
     } finally {
       setLoading(false);
     }
@@ -41,7 +44,7 @@ export default function ReportsPage() {
   async function handleGenerate(e: React.FormEvent) {
     e.preventDefault();
     if (!selectedCalcId) return;
-    setError('');
+    setGenerateError('');
     setGenerating(true);
     try {
       const res = await api.generateReport({
@@ -51,27 +54,37 @@ export default function ReportsPage() {
       setReports((prev) => [res.report, ...prev]);
       setReportTitle('');
     } catch (err) {
-      setError((err as Error).message);
+      setGenerateError(getErrorMessage(err, 'Failed to generate PDF report.'));
     } finally {
       setGenerating(false);
     }
   }
 
   async function handleDownload(rep: GeneratedReportItem) {
-    setError('');
+    if (downloadingId !== null) return;
+    setReportsError('');
     setDownloadingId(rep.id);
     try {
       await api.downloadReportPdf(rep.id, rep.report_title);
     } catch (err) {
-      setError((err as Error).message);
+      setReportsError(getErrorMessage(err, 'Failed to download PDF report.'));
     } finally {
       setDownloadingId(null);
     }
   }
 
   async function handleDelete(id: number) {
-    await api.deleteReport(id);
-    setReports((prev) => prev.filter((r) => r.id !== id));
+    if (deletingId !== null) return;
+    setReportsError('');
+    setDeletingId(id);
+    try {
+      await api.deleteReport(id);
+      setReports((prev) => prev.filter((r) => r.id !== id));
+    } catch (err) {
+      setReportsError(getErrorMessage(err, 'Failed to delete report.'));
+    } finally {
+      setDeletingId(null);
+    }
   }
 
   return (
@@ -134,9 +147,9 @@ export default function ReportsPage() {
           </div>
         )}
 
-        {error && (
+        {generateError && (
           <div className="p-3 rounded-lg bg-red-50 border border-red-200 text-xs text-red-800">
-            {error}
+            {generateError}
           </div>
         )}
       </form>
@@ -146,6 +159,11 @@ export default function ReportsPage() {
         <h2 className="font-display text-base font-semibold text-slate-900 mb-4">
           Saved Reports
         </h2>
+        {reportsError && (
+          <div className="mb-4 p-3 rounded-lg bg-red-50 border border-red-200 text-xs text-red-800">
+            {reportsError}
+          </div>
+        )}
         {loading ? (
           <p className="text-xs text-slate-500">Loading reports...</p>
         ) : reports.length === 0 ? (
@@ -181,19 +199,26 @@ export default function ReportsPage() {
                     <td className="py-3 pl-4 text-right">
                       <div className="inline-flex items-center gap-3">
                         <button
+                          type="button"
                           onClick={() => handleDownload(rep)}
-                          disabled={downloadingId === rep.id}
-                          className="inline-flex items-center gap-1 text-indigo-900 font-semibold hover:underline cursor-pointer disabled:opacity-50"
+                          disabled={downloadingId !== null}
+                          className="inline-flex items-center gap-1 text-indigo-900 font-semibold hover:underline cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
                         >
                           <Download className="w-3.5 h-3.5" />
                           {downloadingId === rep.id ? 'Downloading...' : 'Download PDF'}
                         </button>
                         <button
+                          type="button"
                           onClick={() => handleDelete(rep.id)}
-                          className="text-slate-400 hover:text-red-700 cursor-pointer"
+                          disabled={deletingId !== null}
+                          className="text-slate-400 hover:text-red-700 cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
                           aria-label="Delete report"
                         >
-                          <Trash2 className="w-3.5 h-3.5" />
+                          {deletingId === rep.id ? (
+                            <span className="text-[11px] text-slate-500">Deleting...</span>
+                          ) : (
+                            <Trash2 className="w-3.5 h-3.5" />
+                          )}
                         </button>
                       </div>
                     </td>

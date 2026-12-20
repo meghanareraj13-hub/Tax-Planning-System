@@ -1,9 +1,18 @@
 import 'dotenv/config';
 import express, { NextFunction, Request, Response } from 'express';
 import crypto from 'node:crypto';
+import fs from 'node:fs';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { createServer as createViteServer } from 'vite';
-import { db, hashPassword, hashToken, initDatabase, verifyPassword } from './src/db/database.ts';
+import {
+  db,
+  hashPassword,
+  hashToken,
+  initDatabase,
+  pruneExpiredSessions,
+  verifyPassword,
+} from './src/db/database.ts';
 import { calculateTaxes } from './src/tax_engine/calculator.ts';
 import { TAX_RULES_BY_FY } from './src/tax_engine/rules.ts';
 import { TaxCalculationOutput, TaxInput } from './src/tax_engine/types.ts';
@@ -92,8 +101,151 @@ function createSessionForUser(userId: number): string {
   return rawToken;
 }
 
-export function createApp() {
+function parsePositiveIntId(raw: unknown): number | null {
+  if (typeof raw === 'number') {
+    return Number.isSafeInteger(raw) && raw > 0 ? raw : null;
+  }
+  if (typeof raw === 'string') {
+    const trimmed = raw.trim();
+    if (!/^\d+$/.test(trimmed)) return null;
+    const parsed = Number(trimmed);
+    return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : null;
+  }
+  return null;
+}
+
+type AsyncRouteHandler = (
+  req: AuthenticatedRequest,
+  res: Response,
+  next: NextFunction
+) => Promise<void>;
+
+function asyncHandler(fn: AsyncRouteHandler) {
+  return (req: AuthenticatedRequest, res: Response, next: NextFunction) => {
+    Promise.resolve(fn(req, res, next)).catch(next);
+  };
+}
+
+function getSafeErrorLogMeta(err: unknown): { errorName: string; statusCode?: number } {
+  const errorName =
+    err instanceof Error && typeof err.name === 'string'
+      ? err.name.slice(0, 64)
+      : 'UnknownError';
+  const errObj = err as { statusCode?: unknown; status?: unknown };
+  const rawStatus =
+    typeof errObj?.statusCode === 'number'
+      ? errObj.statusCode
+      : typeof errObj?.status === 'number'
+      ? errObj.status
+      : undefined;
+  return rawStatus !== undefined && Number.isInteger(rawStatus)
+    ? { errorName, statusCode: rawStatus }
+    : { errorName };
+}
+
+function formatAiClientError(err: unknown): { status: number; message: string } {
+  const errorObj = err as Error & { statusCode?: number; status?: number };
+  const status = errorObj?.statusCode || errorObj?.status || 500;
+  const rawMessage = typeof errorObj?.message === 'string' ? errorObj.message : '';
+
+  if (status === 503) {
+    if (rawMessage.includes('Gemini API key is not configured')) {
+      return {
+        status: 503,
+        message: 'Gemini API key is not configured. Please set GEMINI_API_KEY in Settings > Secrets.',
+      };
+    }
+    return {
+      status: 503,
+      message: 'Gemini AI advisory service is temporarily unavailable. Please try again shortly.',
+    };
+  }
+
+  if (status === 429) {
+    return {
+      status: 429,
+      message: 'AI advisory service is temporarily rate-limited. Please try again shortly.',
+    };
+  }
+
+  if (status === 504) {
+    return {
+      status: 504,
+      message: 'Gemini AI advisory service timed out. Please try again shortly.',
+    };
+  }
+
+  return {
+    status: 500,
+    message: 'Unable to reach Gemini AI advisory service. Please try again later.',
+  };
+}
+
+function createAuthRateLimiter(options: { windowMs: number; maxAttempts: number }) {
+  const attempts = new Map<string, { count: number; windowStart: number }>();
+  return (scope: string, req: Request, res: Response, next: NextFunction) => {
+    const now = Date.now();
+    for (const [key, item] of attempts.entries()) {
+      if (now - item.windowStart > options.windowMs) {
+        attempts.delete(key);
+      }
+    }
+    const clientIp = req.ip || req.socket.remoteAddress || 'unknown';
+    const bucketKey = `${scope}:${clientIp}`;
+    const existing = attempts.get(bucketKey);
+    if (!existing || now - existing.windowStart > options.windowMs) {
+      attempts.set(bucketKey, { count: 1, windowStart: now });
+      next();
+      return;
+    }
+    if (existing.count >= options.maxAttempts) {
+      const retryAfterSec = Math.max(
+        1,
+        Math.ceil((options.windowMs - (now - existing.windowStart)) / 1000)
+      );
+      res.setHeader('Retry-After', String(retryAfterSec));
+      res.status(429).json({
+        success: false,
+        error: `Too many authentication attempts. Please wait ${retryAfterSec} seconds and try again.`,
+      });
+      return;
+    }
+    existing.count += 1;
+    next();
+  };
+}
+
+export interface CreateAppOptions {
+  aiService?: {
+    generateTaxAdvice?: typeof generateTaxAdvice;
+    generatePersonalizedRecommendations?: typeof generatePersonalizedRecommendations;
+  };
+  authRateLimit?: {
+    windowMs?: number;
+    maxAttempts?: number;
+  };
+}
+
+export function createApp(options: CreateAppOptions = {}) {
+  const aiAdviceFn = options.aiService?.generateTaxAdvice ?? generateTaxAdvice;
+  const aiRecommendationsFn =
+    options.aiService?.generatePersonalizedRecommendations ?? generatePersonalizedRecommendations;
+  const checkAuthRateLimit = createAuthRateLimiter({
+    windowMs: options.authRateLimit?.windowMs ?? 15 * 60 * 1000,
+    maxAttempts: options.authRateLimit?.maxAttempts ?? 20,
+  });
+
   const app = express();
+  app.disable('x-powered-by');
+  if (process.env.TRUST_PROXY !== 'false') {
+    app.set('trust proxy', 1);
+  }
+  app.use((_req, res, next) => {
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+    res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
+    next();
+  });
   app.use(express.json({ limit: '1mb' }));
 
   // Health & rules metadata
@@ -140,7 +292,7 @@ export function createApp() {
   });
 
   // Public deterministic preview calculator (does not persist)
-  app.post('/api/tax/preview', (req, res) => {
+  app.post('/api/tax/preview', (req, res, next) => {
     try {
       const validated = validateTaxPayload(req.body || {});
       const result = calculateTaxes(validated);
@@ -150,12 +302,15 @@ export function createApp() {
         res.status(err.statusCode).json({ success: false, error: err.message, errors: err.errors });
         return;
       }
-      res.status(400).json({ success: false, error: (err as Error).message });
+      next(err);
     }
   });
 
   // Authentication
-  app.post('/api/auth/register', (req, res) => {
+  app.post(
+    '/api/auth/register',
+    (req, res, next) => checkAuthRateLimit('register', req, res, next),
+    (req, res) => {
     try {
       const email = String(req.body?.email || '').trim().toLowerCase();
       const password = String(req.body?.password || '');
@@ -194,12 +349,15 @@ export function createApp() {
         user: { id: userId, email, fullName },
       });
     } catch (err) {
-      console.error('Register error:', err);
+      console.error('Register error', getSafeErrorLogMeta(err));
       res.status(500).json({ error: 'Failed to create account.' });
     }
   });
 
-  app.post('/api/auth/login', (req, res) => {
+  app.post(
+    '/api/auth/login',
+    (req, res, next) => checkAuthRateLimit('login', req, res, next),
+    (req, res) => {
     try {
       const email = String(req.body?.email || '').trim().toLowerCase();
       const password = String(req.body?.password || '');
@@ -226,7 +384,7 @@ export function createApp() {
         user: { id: userRow.id, email: userRow.email, fullName: userRow.full_name },
       });
     } catch (err) {
-      console.error('Login error:', err);
+      console.error('Login error', getSafeErrorLogMeta(err));
       res.status(500).json({ error: 'Sign in failed.' });
     }
   });
@@ -346,7 +504,7 @@ export function createApp() {
     res.json({ records: rows });
   });
 
-  app.post('/api/income', requireAuth, (req: AuthenticatedRequest, res) => {
+  app.post('/api/income', requireAuth, (req: AuthenticatedRequest, res, next) => {
     try {
       const userId = req.user!.id;
       const n = validateTaxPayload(req.body || {});
@@ -397,14 +555,18 @@ export function createApp() {
         res.status(err.statusCode).json({ success: false, error: err.message, errors: err.errors });
         return;
       }
-      res.status(400).json({ error: (err as Error).message });
+      next(err);
     }
   });
 
-  app.put('/api/income/:id', requireAuth, (req: AuthenticatedRequest, res) => {
+  app.put('/api/income/:id', requireAuth, (req: AuthenticatedRequest, res, next) => {
     try {
       const userId = req.user!.id;
-      const id = Number(req.params.id);
+      const id = parsePositiveIntId(req.params.id);
+      if (!id) {
+        res.status(400).json({ success: false, error: 'Invalid income record ID.' });
+        return;
+      }
       const existing = db
         .prepare('SELECT id FROM income_records WHERE id = ? AND user_id = ?')
         .get(id, userId);
@@ -461,14 +623,19 @@ export function createApp() {
         res.status(err.statusCode).json({ success: false, error: err.message, errors: err.errors });
         return;
       }
-      res.status(400).json({ error: (err as Error).message });
+      next(err);
     }
   });
 
   app.delete('/api/income/:id', requireAuth, (req: AuthenticatedRequest, res) => {
+    const id = parsePositiveIntId(req.params.id);
+    if (!id) {
+      res.status(400).json({ success: false, error: 'Invalid income record ID.' });
+      return;
+    }
     const info = db
       .prepare('DELETE FROM income_records WHERE id = ? AND user_id = ?')
-      .run(Number(req.params.id), req.user!.id);
+      .run(id, req.user!.id);
     if (info.changes === 0) {
       res.status(404).json({ error: 'Income record not found.' });
       return;
@@ -484,7 +651,7 @@ export function createApp() {
     res.json({ records: rows });
   });
 
-  app.post('/api/deductions', requireAuth, (req: AuthenticatedRequest, res) => {
+  app.post('/api/deductions', requireAuth, (req: AuthenticatedRequest, res, next) => {
     try {
       const userId = req.user!.id;
       const n = validateTaxPayload(req.body || {});
@@ -524,14 +691,19 @@ export function createApp() {
         res.status(err.statusCode).json({ success: false, error: err.message, errors: err.errors });
         return;
       }
-      res.status(400).json({ error: (err as Error).message });
+      next(err);
     }
   });
 
   app.delete('/api/deductions/:id', requireAuth, (req: AuthenticatedRequest, res) => {
+    const id = parsePositiveIntId(req.params.id);
+    if (!id) {
+      res.status(400).json({ success: false, error: 'Invalid deduction record ID.' });
+      return;
+    }
     const info = db
       .prepare('DELETE FROM deduction_records WHERE id = ? AND user_id = ?')
-      .run(Number(req.params.id), req.user!.id);
+      .run(id, req.user!.id);
     if (info.changes === 0) {
       res.status(404).json({ error: 'Deduction record not found.' });
       return;
@@ -540,7 +712,7 @@ export function createApp() {
   });
 
   // Deterministic Tax Calculation (saves calculation & history)
-  app.post('/api/tax/calculate', requireAuth, (req: AuthenticatedRequest, res) => {
+  app.post('/api/tax/calculate', requireAuth, (req: AuthenticatedRequest, res, next) => {
     try {
       const userId = req.user!.id;
       const saveRecord = req.body?.save !== false;
@@ -640,20 +812,21 @@ export function createApp() {
         res.status(err.statusCode).json({ success: false, error: err.message, errors: err.errors });
         return;
       }
-      res.status(400).json({ success: false, error: (err as Error).message });
+      next(err);
     }
   });
 
   app.get('/api/tax/compare', requireAuth, (req: AuthenticatedRequest, res) => {
     const userId = req.user!.id;
-    const calcIdParam = req.query?.calculationId || req.query?.calculation_id;
+    const calcIdParam =
+      req.query?.calculationId !== undefined ? req.query.calculationId : req.query?.calculation_id;
     let row:
       | { id: number; result_json: string; rule_version?: string }
       | undefined;
 
     if (calcIdParam !== undefined) {
-      const parsed = Number(calcIdParam);
-      if (!Number.isInteger(parsed) || parsed <= 0) {
+      const parsed = parsePositiveIntId(calcIdParam);
+      if (!parsed) {
         res.status(400).json({ success: false, error: 'Invalid calculationId query parameter.' });
         return;
       }
@@ -703,7 +876,11 @@ export function createApp() {
   });
 
   app.get('/api/tax/summary/:id', requireAuth, (req: AuthenticatedRequest, res) => {
-    const calcId = Number(req.params.id);
+    const calcId = parsePositiveIntId(req.params.id);
+    if (!calcId) {
+      res.status(400).json({ success: false, error: 'Invalid calculation ID.' });
+      return;
+    }
     const row = db
       .prepare('SELECT id, input_json, result_json, created_at FROM tax_calculations WHERE id = ? AND user_id = ?')
       .get(calcId, req.user!.id) as
@@ -724,7 +901,7 @@ export function createApp() {
     res.json({ success: true, summary });
   });
 
-  app.post('/api/tax/optimize', requireAuth, (req: AuthenticatedRequest, res) => {
+  app.post('/api/tax/optimize', requireAuth, (req: AuthenticatedRequest, res, next) => {
     try {
       const normalized = validateTaxPayload(req.body || {});
       const calculation = calculateTaxes(normalized);
@@ -744,7 +921,7 @@ export function createApp() {
         res.status(err.statusCode).json({ success: false, error: err.message, errors: err.errors });
         return;
       }
-      res.status(400).json({ success: false, error: (err as Error).message });
+      next(err);
     }
   });
 
@@ -793,9 +970,14 @@ export function createApp() {
   });
 
   app.delete('/api/tax/history/:id', requireAuth, (req: AuthenticatedRequest, res) => {
+    const calcId = parsePositiveIntId(req.params.id);
+    if (!calcId) {
+      res.status(400).json({ success: false, error: 'Invalid calculation ID.' });
+      return;
+    }
     const info = db
       .prepare('DELETE FROM tax_calculations WHERE id = ? AND user_id = ?')
-      .run(Number(req.params.id), req.user!.id);
+      .run(calcId, req.user!.id);
     if (info.changes === 0) {
       res.status(404).json({ error: 'Calculation record not found.' });
       return;
@@ -821,31 +1003,38 @@ export function createApp() {
     res.json({ cleared: true });
   });
 
-  const handleAiQuestion = async (req: AuthenticatedRequest, res: Response) => {
+  const handleAiQuestion: AsyncRouteHandler = async (req: AuthenticatedRequest, res: Response) => {
     try {
       const userId = req.user!.id;
       const question = sanitizeText(req.body?.question || req.body?.message || '', 2000);
       if (!question) {
-        res.status(400).json({ error: 'Please enter a question for the AI Tax Advisor.' });
+        res.status(400).json({ success: false, error: 'Please enter a question for the AI Tax Advisor.' });
         return;
       }
 
       const rateCheck = checkAiRateLimit(userId);
       if (!rateCheck.allowed) {
         res.status(429).json({
+          success: false,
           error: `Rate limit reached. Please wait ${rateCheck.retryAfterSec} seconds before sending another question.`,
         });
         return;
       }
 
-      const calcIdParam = req.body?.calculationId || req.body?.calculation_id;
+      const calcIdParam =
+        req.body?.calculationId !== undefined ? req.body.calculationId : req.body?.calculation_id;
       let latestCalcRow: { id: number; result_json: string } | undefined;
-      if (calcIdParam !== undefined) {
+      if (calcIdParam !== undefined && calcIdParam !== null) {
+        const calcId = parsePositiveIntId(calcIdParam);
+        if (!calcId) {
+          res.status(400).json({ success: false, error: 'Invalid calculationId.' });
+          return;
+        }
         latestCalcRow = db
           .prepare('SELECT id, result_json FROM tax_calculations WHERE id = ? AND user_id = ?')
-          .get(Number(calcIdParam), userId) as { id: number; result_json: string } | undefined;
+          .get(calcId, userId) as { id: number; result_json: string } | undefined;
         if (!latestCalcRow) {
-          res.status(404).json({ error: 'Calculation not found.' });
+          res.status(404).json({ success: false, error: 'Calculation not found.' });
           return;
         }
       } else {
@@ -877,7 +1066,7 @@ export function createApp() {
         .all(userId) as Array<{ role: 'user' | 'assistant'; message: string }>;
       historyRows.reverse();
 
-      const reply = await generateTaxAdvice({
+      const reply = await aiAdviceFn({
         question,
         history: historyRows,
         latestCalculation,
@@ -907,103 +1096,117 @@ export function createApp() {
         usedCalculationId: contextId,
       });
     } catch (err) {
-      const errorObj = err as Error & { statusCode?: number; status?: number };
-      const status = errorObj.statusCode || errorObj.status || 500;
-      console.error('AI chat error:', errorObj.message);
-      res.status(status).json({
+      console.error('AI chat error', getSafeErrorLogMeta(err));
+      const formatted = formatAiClientError(err);
+      res.status(formatted.status).json({
         success: false,
-        error: errorObj.message || 'Unable to reach Gemini AI advisory service.',
+        error: formatted.message,
       });
     }
   };
 
-  app.post('/api/ai/chat', requireAuth, handleAiQuestion);
-  app.post('/api/ai/ask', requireAuth, handleAiQuestion);
+  app.post('/api/ai/chat', requireAuth, asyncHandler(handleAiQuestion));
+  app.post('/api/ai/ask', requireAuth, asyncHandler(handleAiQuestion));
 
-  app.post('/api/ai/recommendations', requireAuth, async (req: AuthenticatedRequest, res) => {
-    const userId = req.user!.id;
-    const rateCheck = checkAiRateLimit(userId);
-    if (!rateCheck.allowed) {
-      res.status(429).json({
-        success: false,
-        error: `Rate limit reached. Please wait ${rateCheck.retryAfterSec} seconds before requesting again.`,
-      });
-      return;
-    }
-
-    const calcIdParam = req.body?.calculationId || req.body?.calculation_id;
-    let calcRow:
-      | { id: number; input_json: string; result_json: string }
-      | undefined;
-
-    if (calcIdParam !== undefined) {
-      calcRow = db
-        .prepare('SELECT id, input_json, result_json FROM tax_calculations WHERE id = ? AND user_id = ?')
-        .get(Number(calcIdParam), userId) as
-        | { id: number; input_json: string; result_json: string }
-        | undefined;
-      if (!calcRow) {
-        res.status(404).json({ success: false, error: 'Calculation not found.' });
+  app.post(
+    '/api/ai/recommendations',
+    requireAuth,
+    asyncHandler(async (req: AuthenticatedRequest, res: Response) => {
+      const userId = req.user!.id;
+      const rateCheck = checkAiRateLimit(userId);
+      if (!rateCheck.allowed) {
+        res.status(429).json({
+          success: false,
+          error: `Rate limit reached. Please wait ${rateCheck.retryAfterSec} seconds before requesting again.`,
+        });
         return;
       }
-    } else {
-      calcRow = db
-        .prepare(
-          'SELECT id, input_json, result_json FROM tax_calculations WHERE user_id = ? ORDER BY id DESC LIMIT 1'
-        )
-        .get(userId) as
+
+      const calcIdParam =
+        req.body?.calculationId !== undefined ? req.body.calculationId : req.body?.calculation_id;
+      let calcRow:
         | { id: number; input_json: string; result_json: string }
         | undefined;
-    }
 
-    if (!calcRow) {
-      res.status(400).json({
-        success: false,
-        error: 'Save a tax calculation first to generate personalized recommendations.',
+      if (calcIdParam !== undefined && calcIdParam !== null) {
+        const calcId = parsePositiveIntId(calcIdParam);
+        if (!calcId) {
+          res.status(400).json({ success: false, error: 'Invalid calculationId.' });
+          return;
+        }
+        calcRow = db
+          .prepare('SELECT id, input_json, result_json FROM tax_calculations WHERE id = ? AND user_id = ?')
+          .get(calcId, userId) as
+          | { id: number; input_json: string; result_json: string }
+          | undefined;
+        if (!calcRow) {
+          res.status(404).json({ success: false, error: 'Calculation not found.' });
+          return;
+        }
+      } else {
+        calcRow = db
+          .prepare(
+            'SELECT id, input_json, result_json FROM tax_calculations WHERE user_id = ? ORDER BY id DESC LIMIT 1'
+          )
+          .get(userId) as
+          | { id: number; input_json: string; result_json: string }
+          | undefined;
+      }
+
+      if (!calcRow) {
+        res.status(400).json({
+          success: false,
+          error: 'Save a tax calculation first to generate personalized recommendations.',
+        });
+        return;
+      }
+
+      const calcInput = JSON.parse(calcRow.input_json) as TaxInput;
+      const calcResult = JSON.parse(calcRow.result_json) as TaxCalculationOutput;
+      const detRecommendations = buildRecommendationAnalysis(calcInput, calcResult);
+
+      const profileRow = db
+        .prepare(
+          'SELECT age_group, employment_type, is_metro, default_fy FROM user_profiles WHERE user_id = ?'
+        )
+        .get(userId) as
+        | { age_group: string; employment_type: string; is_metro: number; default_fy: string }
+        | undefined;
+
+      let aiExplanation: string | null = null;
+      let aiError: string | null = null;
+      try {
+        aiExplanation = await aiRecommendationsFn({
+          latestCalculation: calcResult,
+          deterministicRecommendations: detRecommendations,
+          profile: {
+            ageGroup: profileRow?.age_group || 'below60',
+            employmentType: profileRow?.employment_type || 'salaried',
+            isMetro: profileRow ? Boolean(profileRow.is_metro) : true,
+            defaultFy: profileRow?.default_fy || 'FY 2025-26',
+          },
+        });
+      } catch (err) {
+        console.error('AI recommendation error', getSafeErrorLogMeta(err));
+        const formatted = formatAiClientError(err);
+        aiError =
+          formatted.status === 500
+            ? 'Gemini AI advisory service is currently unavailable. Deterministic recommendations are shown above.'
+            : formatted.message;
+      }
+
+      res.json({
+        success: true,
+        calculation_id: calcRow.id,
+        tax_year: calcResult.financialYear,
+        rule_version: calcResult.ruleVersion,
+        recommendations: detRecommendations,
+        ai_explanation: aiExplanation,
+        ai_available: aiExplanation !== null,
+        ai_error: aiError,
       });
-      return;
-    }
-
-    const calcInput = JSON.parse(calcRow.input_json) as TaxInput;
-    const calcResult = JSON.parse(calcRow.result_json) as TaxCalculationOutput;
-    const detRecommendations = buildRecommendationAnalysis(calcInput, calcResult);
-
-    const profileRow = db
-      .prepare(
-        'SELECT age_group, employment_type, is_metro, default_fy FROM user_profiles WHERE user_id = ?'
-      )
-      .get(userId) as
-      | { age_group: string; employment_type: string; is_metro: number; default_fy: string }
-      | undefined;
-
-    let aiExplanation: string | null = null;
-    let aiError: string | null = null;
-    try {
-      aiExplanation = await generatePersonalizedRecommendations({
-        latestCalculation: calcResult,
-        deterministicRecommendations: detRecommendations,
-        profile: {
-          ageGroup: profileRow?.age_group || 'below60',
-          employmentType: profileRow?.employment_type || 'salaried',
-          isMetro: profileRow ? Boolean(profileRow.is_metro) : true,
-          defaultFy: profileRow?.default_fy || 'FY 2025-26',
-        },
-      });
-    } catch (err) {
-      aiError = (err as Error).message || 'Gemini AI unavailable.';
-    }
-
-    res.json({
-      success: true,
-      calculation_id: calcRow.id,
-      tax_year: calcResult.financialYear,
-      rule_version: calcResult.ruleVersion,
-      recommendations: detRecommendations,
-      ai_explanation: aiExplanation,
-      ai_available: aiExplanation !== null,
-      ai_error: aiError,
-    });
-  });
+    })
+  );
 
   // Financial Reports & PDF Download
   app.get('/api/reports', requireAuth, (req: AuthenticatedRequest, res) => {
@@ -1021,62 +1224,80 @@ export function createApp() {
     res.json({ reports });
   });
 
-  app.post('/api/reports/generate', requireAuth, async (req: AuthenticatedRequest, res) => {
-    const userId = req.user!.id;
-    const calculationId = Number(req.body?.calculationId);
-    const calcRow = db
-      .prepare(
-        'SELECT id, financial_year, title, created_at, result_json FROM tax_calculations WHERE id = ? AND user_id = ?'
-      )
-      .get(calculationId, userId) as
-      | { id: number; financial_year: string; title: string; created_at: string; result_json: string }
-      | undefined;
-
-    if (!calcRow) {
-      res.status(404).json({ error: 'Calculation record not found for report generation.' });
-      return;
-    }
-
-    const reportTitle = sanitizeText(
-      req.body?.reportTitle || `${calcRow.title} — Tax Advisory Report`,
-      120
-    );
-
-    const pdfBuffer = await generateTaxReportPdfBuffer({
-      reportTitle,
-      userName: req.user!.fullName,
-      userEmail: req.user!.email,
-      generatedAt: calcRow.created_at,
-      calculation: JSON.parse(calcRow.result_json) as TaxCalculationOutput,
-      calculationId: calcRow.id,
-    });
-    const fileName = `tax_report_calc_${calcRow.id}.pdf`;
-
-    const insert = db
-      .prepare(
-        `INSERT INTO generated_reports (user_id, calculation_id, report_title, financial_year, file_name, file_format, file_size_bytes)
-         VALUES (?, ?, ?, ?, ?, 'application/pdf', ?)`
-      )
-      .run(userId, calcRow.id, reportTitle, calcRow.financial_year, fileName, pdfBuffer.length);
-
-    const report = db
-      .prepare(
-        `SELECT r.id, r.calculation_id, r.report_title, r.financial_year,
-                r.file_name, r.file_format, r.file_size_bytes, r.created_at,
-                c.old_tax, c.new_tax, c.recommended_regime, c.potential_savings
-         FROM generated_reports r
-         JOIN tax_calculations c ON c.id = r.calculation_id
-         WHERE r.id = ? AND r.user_id = ?`
-      )
-      .get(Number(insert.lastInsertRowid), userId);
-
-    res.status(201).json({ report });
-  });
-
-  app.get('/api/tax/report/:calculationId', requireAuth, async (req: AuthenticatedRequest, res) => {
-    try {
+  app.post(
+    '/api/reports/generate',
+    requireAuth,
+    asyncHandler(async (req: AuthenticatedRequest, res: Response) => {
       const userId = req.user!.id;
-      const calcId = Number(req.params.calculationId);
+      const calculationId = parsePositiveIntId(
+        req.body?.calculationId !== undefined ? req.body.calculationId : req.body?.calculation_id
+      );
+      if (!calculationId) {
+        res.status(400).json({ success: false, error: 'Valid calculationId is required.' });
+        return;
+      }
+
+      const calcRow = db
+        .prepare(
+          'SELECT id, financial_year, title, created_at, result_json FROM tax_calculations WHERE id = ? AND user_id = ?'
+        )
+        .get(calculationId, userId) as
+        | { id: number; financial_year: string; title: string; created_at: string; result_json: string }
+        | undefined;
+
+      if (!calcRow) {
+        res.status(404).json({ error: 'Calculation record not found for report generation.' });
+        return;
+      }
+
+      const reportTitle = sanitizeText(
+        req.body?.reportTitle || `${calcRow.title} — Tax Advisory Report`,
+        120
+      );
+
+      const pdfBuffer = await generateTaxReportPdfBuffer({
+        reportTitle,
+        userName: req.user!.fullName,
+        userEmail: req.user!.email,
+        generatedAt: calcRow.created_at,
+        calculation: JSON.parse(calcRow.result_json) as TaxCalculationOutput,
+        calculationId: calcRow.id,
+      });
+      const fileName = `tax_report_calc_${calcRow.id}.pdf`;
+
+      const insert = db
+        .prepare(
+          `INSERT INTO generated_reports (user_id, calculation_id, report_title, financial_year, file_name, file_format, file_size_bytes)
+           VALUES (?, ?, ?, ?, ?, 'application/pdf', ?)`
+        )
+        .run(userId, calcRow.id, reportTitle, calcRow.financial_year, fileName, pdfBuffer.length);
+
+      const report = db
+        .prepare(
+          `SELECT r.id, r.calculation_id, r.report_title, r.financial_year,
+                  r.file_name, r.file_format, r.file_size_bytes, r.created_at,
+                  c.old_tax, c.new_tax, c.recommended_regime, c.potential_savings
+           FROM generated_reports r
+           JOIN tax_calculations c ON c.id = r.calculation_id
+           WHERE r.id = ? AND r.user_id = ?`
+        )
+        .get(Number(insert.lastInsertRowid), userId);
+
+      res.status(201).json({ report });
+    })
+  );
+
+  app.get(
+    '/api/tax/report/:calculationId',
+    requireAuth,
+    asyncHandler(async (req: AuthenticatedRequest, res: Response) => {
+      const userId = req.user!.id;
+      const calcId = parsePositiveIntId(req.params.calculationId);
+      if (!calcId) {
+        res.status(400).json({ success: false, error: 'Invalid calculation ID.' });
+        return;
+      }
+
       const calcRow = db
         .prepare('SELECT id, title, created_at, result_json FROM tax_calculations WHERE id = ? AND user_id = ?')
         .get(calcId, userId) as
@@ -1101,16 +1322,20 @@ export function createApp() {
       res.setHeader('Content-Type', 'application/pdf');
       res.setHeader('Content-Disposition', `attachment; filename="tax_calculation_${calcRow.id}.pdf"`);
       res.send(pdfBuffer);
-    } catch (err) {
-      console.error('Calculation PDF generation error:', err);
-      res.status(500).json({ error: 'Failed to generate PDF report.' });
-    }
-  });
+    })
+  );
 
-  app.get('/api/reports/:id/pdf', requireAuth, async (req: AuthenticatedRequest, res) => {
-    try {
+  app.get(
+    '/api/reports/:id/pdf',
+    requireAuth,
+    asyncHandler(async (req: AuthenticatedRequest, res: Response) => {
       const userId = req.user!.id;
-      const reportId = Number(req.params.id);
+      const reportId = parsePositiveIntId(req.params.id);
+      if (!reportId) {
+        res.status(400).json({ success: false, error: 'Invalid report ID.' });
+        return;
+      }
+
       const row = db
         .prepare(
           `SELECT r.report_title, r.created_at, r.calculation_id, c.result_json
@@ -1141,21 +1366,58 @@ export function createApp() {
       res.setHeader('Content-Type', 'application/pdf');
       res.setHeader('Content-Disposition', `attachment; filename="${safeFilename}.pdf"`);
       res.send(pdfBuffer);
-    } catch (err) {
-      console.error('PDF generation error:', err);
-      res.status(500).json({ error: 'Failed to generate PDF report.' });
-    }
-  });
+    })
+  );
 
   app.delete('/api/reports/:id', requireAuth, (req: AuthenticatedRequest, res) => {
+    const reportId = parsePositiveIntId(req.params.id);
+    if (!reportId) {
+      res.status(400).json({ success: false, error: 'Invalid report ID.' });
+      return;
+    }
     const info = db
       .prepare('DELETE FROM generated_reports WHERE id = ? AND user_id = ?')
-      .run(Number(req.params.id), req.user!.id);
+      .run(reportId, req.user!.id);
     if (info.changes === 0) {
       res.status(404).json({ error: 'Report not found.' });
       return;
     }
     res.json({ deleted: true });
+  });
+
+  // Consistent JSON 404 handler for unknown /api routes (must run before Vite/SPA fallback)
+  app.use('/api', (_req, res) => {
+    res.status(404).json({ success: false, error: 'API endpoint not found.' });
+  });
+
+  // Global Express JSON error handler (malformed/oversized JSON & forwarded sync/async failures)
+  app.use((err: unknown, _req: Request, res: Response, next: NextFunction) => {
+    if (res.headersSent) {
+      next(err);
+      return;
+    }
+
+    const bodyErr = err as { type?: string; status?: number; statusCode?: number };
+    if (
+      err instanceof SyntaxError &&
+      'body' in err &&
+      (bodyErr.type === 'entity.parse.failed' || bodyErr.status === 400 || bodyErr.statusCode === 400)
+    ) {
+      res.status(400).json({ success: false, error: 'Invalid JSON request body.' });
+      return;
+    }
+
+    if (
+      bodyErr?.type === 'entity.too.large' ||
+      bodyErr?.status === 413 ||
+      bodyErr?.statusCode === 413
+    ) {
+      res.status(413).json({ success: false, error: 'Request payload is too large.' });
+      return;
+    }
+
+    console.error('Unhandled server error', getSafeErrorLogMeta(err));
+    res.status(500).json({ success: false, error: 'Internal server error.' });
   });
 
   return app;
@@ -1172,17 +1434,84 @@ async function startServer() {
     });
     app.use(vite.middlewares);
   } else {
-    const distPath = path.resolve(process.cwd(), 'dist');
+    const serverDir = path.dirname(fileURLToPath(import.meta.url));
+    const distPath = path.resolve(serverDir, 'dist');
+    const indexHtmlPath = path.join(distPath, 'index.html');
+    if (!fs.existsSync(indexHtmlPath)) {
+      console.warn('Production frontend build not found. Run "npm run build" before starting in production.');
+    }
     app.use(express.static(distPath));
     app.get('*', (_req, res) => {
-      res.sendFile(path.join(distPath, 'index.html'));
+      if (!fs.existsSync(indexHtmlPath)) {
+        res.status(503).send('Application build is not available. Run "npm run build" first.');
+        return;
+      }
+      res.sendFile(indexHtmlPath);
     });
   }
 
+  const sessionCleanupTimer = setInterval(() => {
+    try {
+      pruneExpiredSessions();
+    } catch {
+      // Best-effort cleanup; ignore transient errors
+    }
+  }, 60 * 60 * 1000);
+  sessionCleanupTimer.unref();
+
   const PORT = Number(process.env.PORT || 3000);
-  app.listen(PORT, '0.0.0.0', () => {
+  const server = app.listen(PORT, '0.0.0.0', () => {
     console.log(`Tax Saving Assistant server listening on http://0.0.0.0:${PORT}`);
   });
+
+  let isShuttingDown = false;
+  const shutdown = (signal: NodeJS.Signals) => {
+    if (isShuttingDown) {
+      return;
+    }
+    isShuttingDown = true;
+    console.log(`Received ${signal}. Starting graceful shutdown...`);
+    clearInterval(sessionCleanupTimer);
+
+    const forceExitTimer = setTimeout(() => {
+      console.error('Graceful shutdown timed out; exiting.');
+      process.exit(1);
+    }, 10_000);
+    forceExitTimer.unref();
+
+    const closeDatabase = (): number => {
+      try {
+        db.close();
+        return 0;
+      } catch (dbErr) {
+        console.error('Failed to close SQLite database cleanly', getSafeErrorLogMeta(dbErr));
+        return 1;
+      }
+    };
+
+    try {
+      server.close((closeErr?: Error) => {
+        clearTimeout(forceExitTimer);
+        let exitCode = 0;
+        if (closeErr) {
+          console.error('Failed to close HTTP server cleanly', getSafeErrorLogMeta(closeErr));
+          exitCode = 1;
+        }
+        if (closeDatabase() !== 0) {
+          exitCode = 1;
+        }
+        process.exit(exitCode);
+      });
+    } catch (serverErr) {
+      clearTimeout(forceExitTimer);
+      console.error('Error initiating HTTP server shutdown', getSafeErrorLogMeta(serverErr));
+      closeDatabase();
+      process.exit(1);
+    }
+  };
+
+  process.on('SIGTERM', () => shutdown('SIGTERM'));
+  process.on('SIGINT', () => shutdown('SIGINT'));
 }
 
 if (process.argv[1] && process.argv[1].endsWith('server.ts')) {

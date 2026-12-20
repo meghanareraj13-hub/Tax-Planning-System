@@ -2,7 +2,7 @@ import React, { useState } from 'react';
 import { AlertCircle, Calculator, Plus, Trash2 } from 'lucide-react';
 import { useApp } from '../context/AppContext.tsx';
 import { WorkspaceTab } from '../layouts/DashboardLayout.tsx';
-import { api, SavedIncomeRecord } from '../services/api.ts';
+import { api, getErrorMessage, SavedIncomeRecord } from '../services/api.ts';
 import { FinancialYear } from '../tax_engine/types.ts';
 import { formatDateShort, formatInr } from '../utils/format.ts';
 
@@ -43,7 +43,9 @@ export default function IncomeManagementPage({ onNavigate }: IncomeManagementPag
 
   const [editingId, setEditingId] = useState<number | null>(null);
   const [saving, setSaving] = useState(false);
+  const [deletingId, setDeletingId] = useState<number | null>(null);
   const [error, setError] = useState('');
+  const [tableError, setTableError] = useState('');
   const [successMsg, setSuccessMsg] = useState('');
 
   function startEdit(rec: SavedIncomeRecord) {
@@ -98,7 +100,7 @@ export default function IncomeManagementPage({ onNavigate }: IncomeManagementPag
       dividendIncome,
       unsupportedIncomeAmount,
     ];
-    if (numericFields.some((v) => Number(v) < 0 || Number.isNaN(Number(v)))) {
+    if (numericFields.some((v) => Number(v) < 0 || !Number.isFinite(Number(v)))) {
       setError('All financial amounts must be zero or positive numbers.');
       return;
     }
@@ -129,17 +131,19 @@ export default function IncomeManagementPage({ onNavigate }: IncomeManagementPag
 
     setSaving(true);
     try {
+      let nextSuccessMsg: string;
       if (editingId !== null) {
         await api.updateIncome(editingId, payload);
         setEditingId(null);
-        setSuccessMsg('Income record updated in SQLite database.');
+        nextSuccessMsg = 'Income record updated in SQLite database.';
       } else {
         await api.createIncome(payload);
-        setSuccessMsg('Income record saved to SQLite database.');
+        nextSuccessMsg = 'Income record saved to SQLite database.';
       }
       await refreshWorkspace();
+      setSuccessMsg(nextSuccessMsg);
     } catch (err) {
-      setError((err as Error).message);
+      setError(getErrorMessage(err, 'Failed to save income record.'));
     } finally {
       setSaving(false);
     }
@@ -173,8 +177,20 @@ export default function IncomeManagementPage({ onNavigate }: IncomeManagementPag
   }
 
   async function handleDelete(id: number) {
-    await api.deleteIncome(id);
-    await refreshWorkspace();
+    if (deletingId !== null) return;
+    setTableError('');
+    setDeletingId(id);
+    try {
+      await api.deleteIncome(id);
+      if (editingId === id) {
+        setEditingId(null);
+      }
+      await refreshWorkspace();
+    } catch (err) {
+      setTableError(getErrorMessage(err, 'Failed to delete income record.'));
+    } finally {
+      setDeletingId(null);
+    }
   }
 
   return (
@@ -376,6 +392,11 @@ export default function IncomeManagementPage({ onNavigate }: IncomeManagementPag
         <h2 className="font-display text-base font-semibold text-slate-900 mb-4">
           Saved Income Profiles
         </h2>
+        {tableError && (
+          <div className="mb-4 p-3 rounded-lg bg-red-50 border border-red-200 text-xs text-red-800">
+            {tableError}
+          </div>
+        )}
         {incomeRecords.length === 0 ? (
           <p className="text-xs text-slate-500">No income profiles saved yet.</p>
         ) : (
@@ -406,12 +427,14 @@ export default function IncomeManagementPage({ onNavigate }: IncomeManagementPag
                     <td className="py-3 pl-4 text-right">
                       <div className="inline-flex items-center gap-3">
                         <button
+                          type="button"
                           onClick={() => startEdit(rec)}
                           className="text-slate-700 font-medium hover:text-indigo-900 hover:underline cursor-pointer"
                         >
                           Edit
                         </button>
                         <button
+                          type="button"
                           onClick={() => loadIntoCalculator(rec)}
                           className="inline-flex items-center gap-1 text-indigo-800 font-semibold hover:underline cursor-pointer"
                         >
@@ -419,11 +442,17 @@ export default function IncomeManagementPage({ onNavigate }: IncomeManagementPag
                           Calculate
                         </button>
                         <button
+                          type="button"
                           onClick={() => handleDelete(rec.id)}
+                          disabled={deletingId !== null}
                           aria-label="Delete income record"
-                          className="text-slate-400 hover:text-red-700 cursor-pointer"
+                          className="text-slate-400 hover:text-red-700 cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
                         >
-                          <Trash2 className="w-3.5 h-3.5" />
+                          {deletingId === rec.id ? (
+                            <span className="text-[11px] text-slate-500">Deleting...</span>
+                          ) : (
+                            <Trash2 className="w-3.5 h-3.5" />
+                          )}
                         </button>
                       </div>
                     </td>
